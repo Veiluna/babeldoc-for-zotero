@@ -255,7 +255,7 @@ class FigureBackgroundTests(unittest.TestCase):
         import pymupdf
 
         directory = Path(__file__).resolve().parents[1] / 'build/t081/b' / f'no-chart-{time.time_ns()}'
-        directory.mkdir()
+        directory.mkdir(parents=True)
         source = directory / 'source.pdf'
         with pymupdf.open() as doc:
             p = doc.new_page(width=240, height=160)
@@ -275,7 +275,7 @@ class FigureBackgroundTests(unittest.TestCase):
         import pymupdf
 
         directory = Path(__file__).resolve().parents[1] / 'build/t081/b' / f'font-subset-{time.time_ns()}'
-        directory.mkdir()
+        directory.mkdir(parents=True)
         source, target = directory/'source.pdf', directory/'mono.pdf'
         with pymupdf.open() as doc:
             p = doc.new_page(width=200, height=200)

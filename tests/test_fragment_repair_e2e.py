@@ -1,7 +1,8 @@
 """Integration regression for linked-fragment repair through the real runner.
 
 Run this after the ordinary tests in an environment that has BabelDOC 0.6.4 and
-the read-only ``ztest/samples/liu2022/original.pdf`` fixture:
+the read-only ``ztest/samples/liu2022/original.pdf`` fixture. Both linked
+fragments are on its first physical page:
 
     python tests/test_fragment_repair_e2e.py
 
@@ -23,9 +24,11 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from mock_openai_server import MockOpenAIHandler, MockOpenAIServer
+import mock_openai_server
 
 
 def _compact(text: str) -> str:
@@ -64,7 +67,7 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
         repair_enabled: bool,
         bad_fragment_repairs: bool = False,
         echo_first_fragment: bool = False,
-    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object] | None, list[dict[str, object]], int, str | None, list[str]]:
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object] | None, list[dict[str, object]], int, str | None, list[str], list[str]]:
         if BABELDOC_PYTHON is None:
             self.fail(
                 "BabelDOC Python not found; set ZTF_BABELDOC_PYTHON to the installed environment's python.exe"
@@ -81,6 +84,21 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
             bad_fragment_repairs=bad_fragment_repairs,
             echo_first_fragment=echo_first_fragment,
         )
+        original_translation = mock_openai_server._synthetic_translation
+        target_outputs: dict[str, str] = {}
+
+        def record_translation(source: str, seed: int = 0) -> str:
+            """记录原 mock 为目标片段生成的完整译文，供核对最终 PDF。"""
+            translated = original_translation(source, seed)
+            sources = server.bad_fragment_sources.get(server.bad_fragment_group, {})
+            if source in sources.values():
+                target_outputs[source] = translated
+            return translated
+
+        translation_patch = patch.object(
+            mock_openai_server, "_synthetic_translation", record_translation
+        )
+        translation_patch.start()
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         endpoint = f"http://127.0.0.1:{server.server_address[1]}/v1"
@@ -107,6 +125,8 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
                     str(RUNNER_PATH),
                     "--files",
                     str(INPUT_PDF),
+                    "--pages",
+                    "1",
                     "--output",
                     str(output_dir),
                     "--working-dir",
@@ -175,6 +195,9 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
                         _compact(block)
                         for block in json.loads(extracted.strip().splitlines()[-1])
                     ]
+                    sources = server.bad_fragment_sources.get(server.bad_fragment_group, {})
+                    self.assertTrue(sources.get("first", "").startswith("Network Intrusion Detection systems"))
+                    self.assertTrue(sources.get("second", "").startswith("issue ofinaccessibility"))
                 return (
                     completed,
                     result,
@@ -182,14 +205,40 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
                     server.request_count,
                     server.bad_fragment_group,
                     text_blocks,
+                    [target_outputs.get(source, "") for source in
+                     server.bad_fragment_sources.get(server.bad_fragment_group, {}).values()],
                 )
         finally:
             server.shutdown()
             server_thread.join(timeout=2)
             server.server_close()
+            translation_patch.stop()
+
+    def _assert_target_rendered(self, target_outputs, text_blocks) -> None:
+        """核对完整译文及不同块的起点；MuPDF 可将一个段落分成多个块。"""
+        self.assertEqual(len(target_outputs), 2, target_outputs)
+        matching_blocks = []
+        for output in target_outputs:
+            self.assertTrue(output, "target fragment has no successful translation")
+            normalized = _compact(output)
+            self.assertIn(normalized, "".join(text_blocks), "complete target fragment missing from PDF")
+            matches = [index for index, block in enumerate(text_blocks)
+                       if normalized[:16] in block]
+            self.assertTrue(matches, "target fragment start missing from PDF")
+            matching_blocks.append(matches[0])
+        self.assertNotEqual(*matching_blocks, "target fragments must use distinct text boxes")
+
+    def _assert_clean_ledger(self, records) -> None:
+        """完整成功使用 success，保留原文并降级交付使用 warning。"""
+        finished = [item for item in records if item.get("event") == "job_finished"]
+        self.assertEqual(len(finished), 1, finished)
+        self.assertEqual(finished[0].get("outcome"), "success", finished)
+        summaries = [item for item in records if item.get("event") == "repair_summary"]
+        self.assertEqual(len(summaries), 1, summaries)
+        self.assertEqual(summaries[0].get("failed_items"), 0, summaries)
 
     def test_bad_fragment_response_repairs_both_boxes_in_one_bounded_pass(self) -> None:
-        completed, result, records, request_count, selected_group, text_blocks = self._run_job(
+        completed, result, records, request_count, selected_group, text_blocks, target_outputs = self._run_job(
             repair_enabled=True
         )
         self.assertEqual(
@@ -235,6 +284,8 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
         self.assertEqual(result["repair_request_count"], 1)
         self.assertLessEqual(result["requests"], result["main_minimum_requests"] + 1)
         self.assertEqual(request_count, result["requests"])
+        self._assert_target_rendered(target_outputs, text_blocks)
+        self._assert_clean_ledger(records)
 
         repair_outputs = [item.get("output_preview", "") for item in repaired_items]
         self.assertTrue(all(repair_outputs), repaired_items)
@@ -259,7 +310,7 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
                 self.assertNotIn(source, compact_pdf_text)
 
     def _assert_split_retry_rescued(self, completed, result, records, request_count,
-                                    selected_group, text_blocks) -> None:
+                                    selected_group, text_blocks, target_outputs) -> None:
         """0.8.0：补译后仍失败的断句组拆成独立片段再译 1 次（#56）。"""
         self.assertEqual(completed.returncode, 0, completed.stderr[-5000:])
         self.assertIsNotNone(result, completed.stdout[-5000:])
@@ -278,6 +329,8 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
         self.assertEqual(summary["repair_request_count"], 2)
         self.assertEqual(summary["failed_items"], 0, summary)
         self.assertEqual(request_count, result["requests"])
+        self._assert_target_rendered(target_outputs, text_blocks)
+        self._assert_clean_ledger(records)
         for line in completed.stdout.splitlines():
             if line.startswith("ZTF_WARNING "):
                 warning = json.loads(line[len("ZTF_WARNING "):])
@@ -293,7 +346,7 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
         self._assert_split_retry_rescued(*run)
 
     def test_legacy_repair_disabled_still_repairs_the_group(self) -> None:
-        completed, result, records, request_count, selected_group, text_blocks = self._run_job(
+        completed, result, records, request_count, selected_group, text_blocks, target_outputs = self._run_job(
             repair_enabled=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr[-5000:])
@@ -305,6 +358,8 @@ class LinkedFragmentRepairIntegrationTest(unittest.TestCase):
         self.assertEqual(len(repaired), 2, repaired)
         self.assertTrue(all(item.get("outcome") == "repaired" for item in repaired))
         self.assertTrue(text_blocks)
+        self._assert_target_rendered(target_outputs, text_blocks)
+        self._assert_clean_ledger(records)
         # 0.7.0 表格翻译封存：不再产生表头/表体 warning；若仍有警告，只能是
         # 链接等非段落失败提示，failed_paragraphs 必须为 0。
         for line in completed.stdout.splitlines():

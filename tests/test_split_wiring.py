@@ -9,7 +9,6 @@ import sys
 import tempfile
 import types
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
@@ -272,6 +271,8 @@ class SplitWiringTests(unittest.TestCase):
 
     def test_typesetting_hook_exports_original_xobject_boxes(self):
         """通过实际安装的 runner hook，验证 XObject 原文框在排版后仍保留。"""
+        from babeldoc.format.pdf.document_il import Box
+
         def box(x, y, x2, y2):
             return types.SimpleNamespace(x=x, y=y, x2=x2, y2=y2)
 
@@ -295,6 +296,7 @@ class SplitWiringTests(unittest.TestCase):
             return None
 
         class Typesetting:
+            create_typesetting_units = unused
             _layout_typesetting_units = unused
             _get_optimal_scale = unused
             preprocess_document = unused
@@ -315,6 +317,7 @@ class SplitWiringTests(unittest.TestCase):
         modules = {}
         module_attributes = {
             "openai": {"OpenAI": unused},
+            "babeldoc.format.pdf.document_il": {"Box": Box},
             "babeldoc.format.pdf.document_il.midend.il_translator": {
                 "ILTranslator": type("ILTranslator", (), {
                     "post_translate_paragraph": unused, "pre_translate_paragraph": unused,
@@ -326,6 +329,11 @@ class SplitWiringTests(unittest.TestCase):
             "babeldoc.format.pdf.document_il.midend.layout_parser": {
                 "LayoutParser": type("LayoutParser", (), {
                     "generate_fallback_line_layout_for_page": unused,
+                }),
+            },
+            "babeldoc.format.pdf.document_il.midend.paragraph_finder": {
+                "ParagraphFinder": type("ParagraphFinder", (), {
+                    "_group_characters_into_paragraphs": unused,
                 }),
             },
             "babeldoc.format.pdf.document_il.midend.typesetting": {"Typesetting": Typesetting},

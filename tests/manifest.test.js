@@ -17,7 +17,11 @@ const manifest = JSON.parse(manifestBytes.toString("utf8"));
 assert.equal(manifest.manifest_version, 2);
 assert.equal(manifest.name, "BabelDOC for Zotero");
 assert.match(manifest.description, /Translate PDF attachments/);
-assert.equal(manifest.version, "0.7.0");
+assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+const readme = fs.readFileSync(path.join(repositoryRoot, "README.md"), "utf8");
+const readmeVersion = /^当前版本：\*\*(\d+\.\d+\.\d+)\*\*/m.exec(readme);
+assert.ok(readmeVersion, "README must declare the current version");
+assert.equal(readmeVersion[1], manifest.version, "README must match the packaged version");
 
 const zotero = manifest.applications && manifest.applications.zotero;
 assert.ok(zotero, "applications.zotero is required");
@@ -137,7 +141,7 @@ const release = updatesManifest.addons[zotero.id].updates[0];
 assert.equal(release.version, manifest.version, "updates.json must match the packaged version");
 assert.equal(
   release.update_link,
-  "https://github.com/Veiluna/babeldoc-for-zotero/releases/download/v0.7.0/babeldoc-for-zotero-0.7.0.xpi"
+  `https://github.com/Veiluna/babeldoc-for-zotero/releases/download/v${manifest.version}/babeldoc-for-zotero-${manifest.version}.xpi`
 );
 assert.equal(release.applications.zotero.strict_min_version, zotero.strict_min_version);
 assert.equal(release.applications.zotero.strict_max_version, zotero.strict_max_version);

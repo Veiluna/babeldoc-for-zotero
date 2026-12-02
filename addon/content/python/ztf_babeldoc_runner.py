@@ -6,6 +6,7 @@ import contextlib
 import copy
 import datetime
 import functools
+import itertools
 import html
 import importlib.metadata
 import importlib.util
@@ -475,6 +476,10 @@ def _paragraph_layout_snapshot(
     snapshots: dict[int, dict[str, Any]] = {}
     source_text_by_id = source_text_by_id or {}
     for page_index, page in enumerate(getattr(document, "page", ()) or ()):
+        # create_il 筛选选译页但不重编号；page_number 是当前 PDF 的物理页号。
+        physical_page = getattr(page, "page_number", None)
+        if type(physical_page) is not int or physical_page < 0:
+            physical_page = page_index
         for paragraph in getattr(page, "pdf_paragraph", ()) or ():
             if getattr(paragraph, "xobj_id", None) not in (None, 0):
                 continue
@@ -483,7 +488,7 @@ def _paragraph_layout_snapshot(
                 continue
             snapshots[id(paragraph)] = {
                 "id": id(paragraph),
-                "source_page": page_index,
+                "source_page": physical_page,
                 "source_box": box,
                 "source_text": _text_preview(
                     source_text_by_id.get(id(paragraph))
@@ -513,9 +518,12 @@ def _split_source_snapshot(document: Any) -> dict[int, dict[str, Any]]:
 def _link_paragraph_map(
     document: Any, snapshots: dict[int, dict[str, Any]], page_offset: int = 0
 ) -> dict[str, Any]:
-    """Combine source boxes with final translated paragraph geometry."""
+    """合并原文/译文框；IL 物理页号加一次独立 PDF 分片的页偏移。"""
     paragraphs = []
     for page_index, page in enumerate(getattr(document, "page", ()) or ()):
+        physical_page = getattr(page, "page_number", None)
+        if type(physical_page) is not int or physical_page < 0:
+            physical_page = page_index
         for paragraph_index, paragraph in enumerate(getattr(page, "pdf_paragraph", ()) or ()):
             snapshot = snapshots.get(id(paragraph))
             if snapshot is None:
@@ -526,7 +534,7 @@ def _link_paragraph_map(
             paragraphs.append({
                 **snapshot,
                 "source_page": snapshot["source_page"] + page_offset,
-                "output_page": page_index + page_offset,
+                "output_page": physical_page + page_offset,
                 "output_box": output_box,
                 "output_text_bbox": _paragraph_text_bbox(paragraph, page),
                 "output_formula_boxes": _paragraph_formula_boxes(paragraph, page),
@@ -2815,14 +2823,110 @@ def _paragraph_is_marginal_or_stamp(paragraph: Any, page: Any) -> bool:
 
 
 def body_font_scale_plan(raw_scales: list[float]) -> tuple[float, list[float], int]:
-    """Give a font-size class one common scale, keeping below-floor overflow individual."""
-    if not raw_scales:
-        return 1.0, [], 0
-    normalized = [float(scale) for scale in raw_scales]
-    common_scale = min(max(0.8, min(1.0, scale)) for scale in normalized)
-    final_scales = [scale if scale < 0.8 else common_scale for scale in normalized]
-    overflow_count = sum(scale < 0.8 for scale in normalized)
-    return common_scale, final_scales, overflow_count
+    """正文只允许原字号；旧缩放测量只用于标出待排段落。"""
+    return 1.0, [1.0 for _ in raw_scales], sum(scale < 1.0 for scale in raw_scales)
+
+
+def _source_body_font_size(paragraph: Any) -> float | None:
+    """从非公式实字取主字号；空格及已归入公式的上下标不参与。"""
+    sizes: Counter[float] = Counter()
+    for composition in getattr(paragraph, "pdf_paragraph_composition", ()) or ():
+        if getattr(composition, "pdf_formula", None) is not None:
+            continue
+        chars = []
+        for name in ("pdf_line", "pdf_same_style_characters"):
+            owner = getattr(composition, name, None)
+            chars.extend(getattr(owner, "pdf_character", ()) or ())
+        char = getattr(composition, "pdf_character", None)
+        if char is not None:
+            chars.append(char)
+        for char in chars:
+            if not str(getattr(char, "char_unicode", "") or "").strip():
+                continue
+            if getattr(char, "formula_layout_id", None) is not None:
+                continue
+            value = getattr(getattr(char, "pdf_style", None), "font_size", None)
+            if value is not None and math.isfinite(float(value)) and float(value) > 0:
+                sizes[float(value)] += 1
+    return sizes.most_common(1)[0][0] if sizes else None
+
+
+def _body_author_year_entry(entry: str) -> bool:
+    """辨认一条作者－年份引文；正文与引文共享的括号、数字本身不足以判定。"""
+    year = r"(?:19|20)\d{2}[a-z]?"
+    match = re.fullmatch(rf"(.+?)(?:\s*[,，]\s*|\s+){year}(?:\s*[,，、/]\s*{year})*",
+                         entry.strip())
+    if not match:
+        return False
+    authors = re.sub(r"(?:\s+et\s+al\.?|\s*等)$", "", match[1])
+    names = re.split(r"\s*(?:[,，、]\s*(?:and\b|&)?|\band\b|[&与和及])\s*", authors)
+    for name in names:
+        if re.fullmatch(r"[\u3400-\u9fff]{2,4}", name):
+            continue
+        words = name.split()
+        if not words or not words[-1][0].isupper():
+            return False
+        for word in words:
+            if word in {"de", "del", "der", "van", "von", "da", "di", "la"}:
+                continue
+            if not word[0].isupper() or not all(c.isalpha() or c in ".'’-" for c in word):
+                return False
+    return True
+
+
+def _body_atom_lookahead(units: list[Any], width: float) -> dict[int, float]:
+    """返回短单元内当前位置之后的宽度；长字符串只在原有分隔符处断开。"""
+    text = "".join(value if len(value := unit.try_get_unicode() or "") == 1 else "\ufffc"
+                   for unit in units)
+    pattern = re.compile(
+        r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\u3400-\u9fff，。；（）]+|"
+        r"(?:图|表|式)\s*[（(]?\d+[）)]?|[A-Za-z_][A-Za-z0-9_\-]*"
+    )
+    citations = (m for m in re.finditer(r"[（(]([^()（）]+)[）)]", text)
+                 if all(_body_author_year_entry(entry) for entry in re.split(r"[;；]", m[1])))
+    spans = []
+    for match in itertools.chain(pattern.finditer(text), citations):
+        start, end = match.span()
+        # 右括号及句末标点随前一单元移动，不使用超出栏界的悬挂标点。
+        while end < len(text) and text[end] in "，。！？；：、,.!?;:）)]】》”’":
+            end += 1
+        parts = [(start, end)]
+        if sum(unit.width for unit in units[start:end]) > width:
+            parts = []
+            cursor = start
+            # 并列引文先在条目间断行；只有长 URL/标识符再使用其他已有分隔符。
+            separators = r"[;；]" if text[start] in "（(" else r"[/?.&#=_\-;；]"
+            for separator in re.finditer(separators, text[start:end]):
+                stop = start + separator.end()
+                parts.append((cursor, stop))
+                cursor = stop
+            if cursor < end:
+                parts.append((cursor, end))
+        spans.extend(parts)
+    for match in re.finditer(r"[^\s，。！？；：、,.!?;:）)\]】》”’][，。！？；：、,.!?;:）)\]】》”’]+", text):
+        spans.append(match.span())
+    # 各条规则约束同一组断点。例如开括号后的标识符和紧随其后的闭标点
+    # 都属于下一次可断行之前的宽度，不能分别测量后仅取最大值。
+    joined = set()
+    for start, end in spans:
+        joined.update(range(start, end - 1))
+    for i, unit in enumerate(units[:-1]):
+        if unit.is_cannot_appear_in_line_end_punctuation:
+            joined.add(i)
+            while i + 1 < len(units) - 1 and units[i + 1].is_space:
+                i += 1
+                joined.add(i)
+    lookahead: dict[int, float] = {}
+    remaining = 0.0
+    for i in range(len(units) - 1, -1, -1):
+        unit = units[i]
+        if i not in joined:
+            remaining = 0.0
+        lookahead[id(unit)] = remaining
+        remaining += unit.width
+        if i in joined and remaining > width:
+            raise ValueError("短单元超过栏宽，排版待确认")
+    return lookahead
 
 
 def _has_cut_off_json_prefix(text: str, error: json.JSONDecodeError) -> bool:
@@ -3411,6 +3515,105 @@ def _emit(prefix: str, payload: dict[str, Any], api_key: str) -> None:
     print(line, flush=True)
 
 
+_PRESERVATION_REASONS = frozenset({
+    "ambiguous_prose_ownership", "page_background_boundary",
+    "overlapping_graphic_boundaries", "unconfirmed_text_band",
+    "unsupported_label_glyphs", "label_insertion_failed", "unsupported_row_glyphs",
+    "ambiguous_row_correspondence", "row_measurement_failed", "row_target_outside_figure",
+    "redaction_failed", "row_insertion_failed",
+    "unconfirmed_graphic_ownership", "overlapping_row_targets",
+    "redaction_intersects_non_target", "row_target_occupied", "redaction_intersects_annotation",
+    "label_target_occupied", "label_target_outside_figure", "region_snapshot_failed",
+    "region_rollback_failed", "region_write_failed_rolled_back",
+    "mixed_prose_composition", "explicit_formula_ownership", "unsupported_prose_character",
+    "unsupported_prose_style", "insufficient_prose_anchors", "missing_page_geometry",
+    "insufficient_column_space",
+})
+
+
+def _preservation_warning(record: logging.LogRecord, api_key: str) -> dict[str, Any] | None:
+    """只接受 helper 与正文排版的定位事件；输出数字定位及固定原因和状态。
+
+    page 是 helper 提供的源 PDF 一基页号，region 是源页坐标；count 表示
+    一条段落/区域保留记录，不能使用 helper 的字形数作为段落失败数。
+    """
+    events = {"ztf_figure_text": {"figure_text_preserved"},
+              "ztf_inline_formulas": {"formula_source_preserved", "formula_source_pending"},
+              "ztf_body_layout": {"body_layout_overflow"}}
+    expected = events.get(record.name)
+    if expected is None:
+        return None
+    try:
+        value = json.loads(record.getMessage())
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(value, dict) or not isinstance(value.get("event"), str)
+            or value["event"] not in expected):
+        return None
+    return _preservation_item(value)
+
+
+def _preservation_item(value: dict[str, Any]) -> dict[str, Any] | None:
+    """统一新诊断与旧报告的数字定位；自由文本和未经确认的结果不传播。"""
+    event = value.get("event")
+    if not isinstance(event, str) or event not in {
+            "figure_text_preserved", "formula_source_preserved", "formula_source_pending",
+            "body_layout_overflow"}:
+        return None
+    page = value.get("page")
+    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+        return None
+    reason = value.get("reason")
+    reason = reason if isinstance(reason, str) and reason in _PRESERVATION_REASONS else "unclassified"
+    status = "pending_confirmation"
+    if event == "figure_text_preserved" and reason not in {
+            "unclassified", "region_rollback_failed", "label_insertion_failed",
+            "redaction_failed", "row_insertion_failed"}:
+        status = "layout_preserved"
+    elif event == "formula_source_preserved" and reason in {
+            "unsupported_prose_character", "unsupported_prose_style"}:
+        status = "source_preserved"
+    item = {"event": event, "page": page, "count": 1, "reason": reason, "status": status}
+    region = value.get("region")
+    if (isinstance(region, list) and len(region) == 4
+            and all(isinstance(number, (int, float)) and not isinstance(number, bool)
+                    and math.isfinite(number) for number in region)
+            and region[0] < region[2] and region[1] < region[3]):
+        item["region"] = [round(number, 2) for number in region]
+    paragraph = value.get("paragraph")
+    if isinstance(paragraph, int) and not isinstance(paragraph, bool) and paragraph > 0:
+        item["paragraph"] = paragraph
+    if event == "body_layout_overflow":
+        overflow = value.get("overflow_pt")
+        axis = value.get("axis")
+        if (reason != "insufficient_column_space" or "paragraph" not in item or "region" not in item
+                or isinstance(overflow, bool) or not isinstance(overflow, (int, float))
+                or not math.isfinite(overflow) or overflow <= 0
+                or not isinstance(axis, str) or axis not in {"horizontal", "vertical"}):
+            return None
+        item.update(overflow_pt=overflow, axis=axis)
+    return item
+
+
+def _safe_preservation_warnings(values: Any) -> list[dict[str, Any]]:
+    """导出前再筛选旧记录，防止旁路写入状态中的自由文本进入协议或汇总日志。"""
+    if not isinstance(values, list):
+        return []
+    safe = []
+    seen_overflows = set()
+    for value in values:
+        item = _preservation_item(value) if isinstance(value, dict) else None
+        if item is None:
+            continue
+        if item["event"] == "body_layout_overflow":
+            key = (item["page"], item["paragraph"])
+            if key in seen_overflows:
+                continue
+            seen_overflows.add(key)
+        safe.append(item)
+    return safe
+
+
 class _SynchronousPolicyCapture(logging.Filter):
     """Collect policy records on the emitting thread before QueueHandler enqueues them."""
 
@@ -3480,6 +3683,9 @@ class TranslationPolicy(logging.Handler):
         self.completion_tokens: int | None = None
         self.translation_counts: tuple[int, int, int] | None = None
         self.first_error = ""
+        self.preservation_state: dict[str, Any] | None = None
+        self.preservation_api_key = ""
+        self._preservation_regions: set[str] = set()
 
     def _record_attempt(self, paragraph: Any) -> None:
         if paragraph is None:
@@ -3615,6 +3821,26 @@ class TranslationPolicy(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            item = _preservation_warning(record, self.preservation_api_key)
+            if item is not None and self.preservation_state is not None:
+                with self._lock:
+                    if getattr(record, "_ztf_preservation_captured", False):
+                        return
+                    record._ztf_preservation_captured = True
+                    # mono/dual 后处理可能再次遇到同一图区域，用户报告只展示一次。
+                    key = json.dumps(item, sort_keys=True)
+                    if item["event"] == "figure_text_preserved" and item["reason"] != "unclassified":
+                        if key in self._preservation_regions:
+                            return
+                        self._preservation_regions.add(key)
+                    elif item["event"] == "body_layout_overflow":
+                        key = f"body_layout_overflow:{item['page']}:{item['paragraph']}"
+                        if key in self._preservation_regions:
+                            return
+                        self._preservation_regions.add(key)
+                    self.preservation_state.setdefault("preservation_warnings", []).append(item)
+                    _write_job_log(self.preservation_state, item, self.preservation_api_key)
+                return
             message = record.getMessage()
             token_match = self._completion_tokens_re.match(message)
             if token_match:
@@ -3705,9 +3931,29 @@ class TranslationPolicy(logging.Handler):
         return f"{total} 段中 {successful} 段成功（{fallback} 段保留原文）"
 
 
-def _configure_logging(api_key: str, policy: TranslationPolicy) -> None:
+def _configure_logging(
+    api_key: str, policy: TranslationPolicy, request_state: dict[str, Any] | None = None,
+) -> None:
+    policy.preservation_state = request_state
+    policy.preservation_api_key = api_key
+
     class RedactingStreamHandler(logging.StreamHandler):
         def format(self, record: logging.LogRecord) -> str:
+            item = _preservation_warning(record, api_key)
+            if item is None and record.name == "ztf_body_layout":
+                item = {"event": "preservation_diagnostic_rejected"}
+            if item is None and record.name in {"ztf_figure_text", "ztf_inline_formulas"}:
+                try:
+                    value = json.loads(record.getMessage())
+                except (TypeError, ValueError):
+                    value = None
+                if isinstance(value, dict) and (
+                        "paragraph_start" in value or value.get("event") in (
+                            "figure_text_preserved", "formula_source_preserved", "formula_source_pending")):
+                    item = {"event": "preservation_diagnostic_rejected"}
+            if item is not None:
+                record = logging.makeLogRecord({**record.__dict__,
+                    "msg": json.dumps(item, ensure_ascii=False), "args": ()})
             return _redact(super().format(record), api_key)
 
     handler = RedactingStreamHandler(stream=sys.stderr)
@@ -4005,6 +4251,17 @@ def _install_min_request_patches(
                 text = getattr(paragraph, "unicode", None)
                 if text and id(paragraph) not in source_text_by_id:
                     source_text_by_id[id(paragraph)] = str(text)
+                if _is_body_text_paragraph(paragraph) and not _is_independent_formula_paragraph(paragraph):
+                    size = _source_body_font_size(paragraph)
+                    if size is not None:
+                        request_state.setdefault("body_source_font_sizes", {})[id(paragraph)] = size
+
+    def prepare_source_body_style(paragraph: Any) -> None:
+        size = request_state.get("body_source_font_sizes", {}).get(id(paragraph))
+        if size is not None and paragraph.pdf_style is not None:
+            # 只在实际准备送译时复制本段 base_style，保持保留段及强调样式不变。
+            paragraph.pdf_style = copy.copy(paragraph.pdf_style)
+            paragraph.pdf_style.font_size = size
 
     for translator_class in (ILTranslator, llm_module.ILTranslatorLLMOnly):
         original_translate = getattr(translator_class, "translate", None)
@@ -4170,32 +4427,60 @@ def _install_min_request_patches(
                 paragraph,
                 use_english_line_break,
             )
-        candidate = float(line_skip)
-        last_result = None
-        while candidate >= 1.05:
-            result = original_layout_typesetting_units(
+        # 记录原生换行器给出的实际笔位。公式的可视框可带横向、纵向偏移。
+        placements = []
+
+        def place(source: Any, x: float, y: float, factor: float) -> Any:
+            placed = source.relocate(x, y, factor)
+            placements.append((y, x, source, placed))
+            return placed
+
+        trial_units = []
+        for source in typesetting_units:
+            trial = copy.copy(source)
+            trial.relocate = functools.partial(place, source)
+            trial_units.append(trial)
+        lookahead = _body_atom_lookahead(trial_units, box.x2 - box.x)
+        previous = instance.__dict__.get("_get_width_before_next_break_point")
+        instance._get_width_before_next_break_point = (
+            lambda suffix, factor: lookahead.get(id(suffix[0]), 0.0) * factor
+            if suffix else 0.0
+        )
+        try:
+            result, fits = original_layout_typesetting_units(
                 instance,
-                typesetting_units,
+                trial_units,
                 box,
-                scale,
-                candidate,
+                1.0,
+                1.5,
                 paragraph,
                 use_english_line_break,
             )
-            last_result = result
-            if len(result) > 1 and result[1]:
-                request_state.setdefault("body_line_spacing", {})[id(paragraph)] = candidate
-                return result
-            candidate = round(candidate - 0.05, 4)
-        return last_result if last_result is not None else original_layout_typesetting_units(
-            instance,
-            typesetting_units,
-            box,
-            scale,
-            line_skip,
-            paragraph,
-            use_english_line_break,
-        )
+            if not fits:
+                return result, False
+            adjusted = []
+            shift = 0.0
+            ceiling = box.y2
+            gap = float(paragraph.pdf_style.font_size) * 0.5
+            for baseline, row in itertools.groupby(placements, key=lambda p: p[0]):
+                line = list(row)
+                shift = max(shift, max(placed.box.y2 for _, _, _, placed in line) - ceiling)
+                # 始终从源单元定位到最终笔位，曲线和 Form 保留从原路径到页面的矩阵。
+                for _, x, source, placed in line:
+                    adjusted.append(source.relocate(x, baseline - shift, 1.0) if shift else placed)
+                ceiling = min(placed.box.y for _, _, _, placed in line) - shift - gap
+            result = adjusted
+            fits = fits and all(
+                unit.box.x >= box.x - 0.001 and unit.box.x2 <= box.x2 + 0.001
+                and unit.box.y >= box.y - 0.001 and unit.box.y2 <= box.y2 + 0.001
+                for unit in result
+            )
+            return result, fits
+        finally:
+            if previous is None:
+                del instance._get_width_before_next_break_point
+            else:
+                instance._get_width_before_next_break_point = previous
 
     Typesetting._layout_typesetting_units = layout_with_body_line_spacing
 
@@ -4209,6 +4494,8 @@ def _install_min_request_patches(
         typesetting_units: Any,
         use_english_line_break: bool = True,
     ) -> float:
+        if _font_policy_body(paragraph):
+            return 1.0
         scale = original_get_optimal_scale(
             instance,
             paragraph,
@@ -4246,14 +4533,13 @@ def _install_min_request_patches(
     def apply_common_body_scales(
         instance: Any, deferred: list[tuple[Any, Any, Any]]
     ) -> None:
-        """Measure body paragraphs in their final boxes and give each font-size
-        class one scale (floored at 0.8; below-floor overflow stays individual)."""
+        """正文在最终段落框内保持原字号，真实溢出由完整试排后统计。"""
         groups: dict[float, list[tuple[Any, float]]] = {}
         for paragraph, page, fonts in deferred:
             if not _font_policy_body(paragraph):
                 continue
             try:
-                font_size = round(float(paragraph.pdf_style.font_size), 1)
+                font_size = float(paragraph.pdf_style.font_size)
             except (TypeError, ValueError, AttributeError):
                 continue
             try:
@@ -4263,7 +4549,8 @@ def _install_min_request_patches(
                 raw_scale = float(instance._get_optimal_scale(paragraph, page, units))
             except Exception:
                 continue
-            groups.setdefault(font_size, []).append((paragraph, raw_scale))
+            # 只归并诊断统计；paragraph 的实际字号仍保留源值。
+            groups.setdefault(round(font_size, 2), []).append((paragraph, raw_scale))
 
         class_summary = []
         for font_size, members in sorted(groups.items()):
@@ -4281,6 +4568,456 @@ def _install_min_request_patches(
                 }
             )
         request_state["body_font_class_summary"] = class_summary
+    def body_expected_unit_count(paragraph: Any) -> int:
+        """计数源组合中的排版单元，缺字不能借重排被掩盖。"""
+        expected_units = 0
+        for composition in paragraph.pdf_paragraph_composition:
+            unicode_run = getattr(composition, "pdf_same_style_unicode_characters", None)
+            if unicode_run is not None:
+                expected_units += len((unicode_run.unicode or "").replace("\n", ""))
+            elif composition.pdf_formula is not None or composition.pdf_character is not None:
+                expected_units += 1
+            else:
+                for owner in (composition.pdf_line, composition.pdf_same_style_characters):
+                    expected_units += len(getattr(owner, "pdf_character", ()) or ())
+        return expected_units
+
+    def prelayout_body_columns(instance: Any, entries: list[tuple[Any, Any, Any]], source_boxes: dict[int, Any]) -> None:
+        """在页内同栏硬边间原字号试排，成功整组落地；不足只登记实际测量。
+
+        source_boxes 是上游缩框前的段落框。组只包含译文正文与几何唯一归属
+        的页级公式/编号；其他段落、图表和未知页级对象均作不可穿越边界。
+        """
+        if not entries:
+            return
+        page = entries[0][1]
+        bounds = _box_tuple(getattr(getattr(page, "cropbox", None), "box", None))
+        if bounds is None:
+            return
+        from babeldoc.format.pdf.document_il import Box
+
+        bodies = [(p, fonts) for p, _, fonts in entries if _font_policy_body(p)
+                  and id(p) not in request_state.get("body_rendered_compositions", {})]
+        if not bodies:
+            return
+        # 原有段落的横向相交区形成栏；跨栏正文不参与借空间。
+        columns = []
+        for p, fonts in sorted(bodies, key=lambda item: source_boxes[id(item[0])].x):
+            box = source_boxes[id(p)]
+            if box.x2 - box.x > (bounds[2] - bounds[0]) * 0.65:
+                continue
+            column = next((c for c in columns if abs(c[0] - box.x) < 12
+                           and min(c[1], box.x2) > max(c[0], box.x)), None)
+            if column is None:
+                columns.append([box.x, box.x2, [(p, fonts)]])
+            else:
+                column[1] = max(column[1], box.x2)
+                column[2].append((p, fonts))
+
+        def overlaps(a: Any, b: Any) -> bool:
+            return min(a.x2, b.x2) > max(a.x, b.x) and min(a.y2, b.y2) > max(a.y, b.y)
+
+        def contained(box: Any, area: Any) -> bool:
+            return (box is not None and box.x >= area.x - 2 and box.x2 <= area.x2 + 2
+                    and box.y >= area.y - 2 and box.y2 <= area.y2 + 2)
+
+        def shift_object(owner: Any, dy: float) -> Any:
+            # 对独立对象保持全部字段及路径；只平移页面坐标和仿射矩阵的平移项。
+            moved = copy.copy(owner)
+            moved.box = copy.copy(owner.box)
+            moved.box.y += dy
+            moved.box.y2 += dy
+            visual = getattr(owner, "visual_bbox", None)
+            if visual:
+                moved.visual_bbox = copy.copy(visual)
+                moved.visual_bbox.box = copy.copy(visual.box)
+                moved.visual_bbox.box.y += dy
+                moved.visual_bbox.box.y2 += dy
+            if hasattr(moved, "relocation_transform"):
+                transform = list(moved.relocation_transform or [1, 0, 0, 1, 0, 0])
+                transform[5] += dy
+                moved.relocation_transform = transform
+            return moved
+
+        def visible_box(obj: Any) -> Any:
+            return getattr(getattr(obj, "visual_bbox", None), "box", None) or obj.box
+
+        def fixed_curve_box(curve: Any, box: Any) -> Any:
+            # 水平、垂直描边的 IL 框只包住中心线。仅在归属判定后补上法向线宽。
+            horizontal, vertical = box.y == box.y2, box.x == box.x2
+            if horizontal == vertical or not curve.stroke_path:
+                return box
+            from pymupdf import Matrix
+
+            state = str(getattr(curve.graphic_state, "passthrough_per_char_instruction", "") or "")
+            widths = re.findall(r"(?<!\S)(\+?(?:\d+(?:\.\d*)?|\.\d+))\s+w(?=\s|$)", state)
+            half_width = float(widths[-1]) / 2 if widths else 0.5
+            identity = (1, 0, 0, 1, 0, 0)
+            matrix = Matrix(*(curve.ctm or identity)) * Matrix(*(curve.relocation_transform or identity))
+            # 0 w 是设备发丝线，保留中心线与实际文字相交的检测。
+            if horizontal:
+                dy = max(math.ulp(box.y), half_width * math.hypot(matrix.b, matrix.d))
+                return Box(box.x, box.y - dy, box.x2, box.y2 + dy)
+            dx = max(math.ulp(box.x), half_width * math.hypot(matrix.a, matrix.c))
+            return Box(box.x - dx, box.y, box.x2 + dx, box.y2)
+
+        source_fonts = {f.font_id: f for f in page.pdf_font}
+        def occupied_box(obj: Any) -> Any:
+            box = visible_box(obj)
+            style = getattr(obj, "pdf_style", None)
+            font = source_fonts.get(style.font_id) if style else None
+            if font and font.ascent is not None and font.descent is not None:
+                size = style.font_size / 1000
+                return Box(box.x, min(box.y, obj.box.y + font.descent * size),
+                           box.x2, max(box.y2, obj.box.y + font.ascent * size))
+            return box
+
+        def envelope(boxes: list[Any]) -> Any:
+            return Box(min(b.x for b in boxes), min(b.y for b in boxes),
+                       max(b.x2 for b in boxes), max(b.y2 for b in boxes))
+
+        def mid_y(box: Any) -> float:
+            return (box.y + box.y2) / 2
+
+        # 在全页只判定一次所有权。可视框来自源字形轮廓，数学大括号的笔位
+        # 可能在检测框外。横线可零高，不能用正面积相交判定它的归属。
+        layouts = [l for l in page.page_layout if _box_tuple(l.box) is not None]
+        equations = []
+        fixed = [l.box for l in layouts if str(l.class_name).lower() in {
+            "figure", "table", "title", "caption", "figure_caption", "table_caption"}]
+        vertical_strokes = []
+        for l in layouts:
+            if l.class_name != "isolate_formula":
+                continue
+            captions = [c for c in layouts if c.class_name == "formula_caption"
+                        and c.box.x >= l.box.x2 and min(l.box.y2, c.box.y2) > max(l.box.y, c.box.y)
+                        and any(left < l.box.x2 and right > l.box.x and c.box.x2 <= right + 12
+                                for left, right, _ in columns)]
+            # 同一水平带两栏都可能有公式，另一栏的编号不能归入本栏。
+            local = [c for c in captions if not any(l.box.x2 <= left < c.box.x for left, _, _ in columns)]
+            if local:
+                captions = local
+            regions = [l, *captions]
+            region = envelope([r.box for r in regions])
+            intersected_columns = sum(min(right, region.x2) > max(left, region.x)
+                                      for left, right, _ in columns)
+            equations.append({"region": region, "layouts": regions, "objects": [],
+                              "movable": len(captions) == 1 and (l.conf or 0) >= 0.5
+                              and intersected_columns == 1})
+        for attr in ("pdf_character", "pdf_curve", "pdf_form", "pdf_figure"):
+            for index, obj in enumerate(getattr(page, attr, ())):
+                if obj.box is None:
+                    continue
+                if attr == "pdf_character" and (obj.char_unicode or "").isspace():
+                    continue
+                box = visible_box(obj)
+                candidates = [e for e in equations if min(e["region"].x2, box.x2) >= max(e["region"].x, box.x)
+                              and min(e["region"].y2, box.y2) >= max(e["region"].y, box.y)]
+                if len(candidates) == 1 and attr != "pdf_figure" and any(
+                    contained(box, l.box) for l in candidates[0]["layouts"]
+                ):
+                    candidates[0]["objects"].append((attr, index, obj))
+                else:
+                    barrier = fixed_curve_box(obj, box) if attr == "pdf_curve" else box
+                    fixed.append(barrier)
+                    if barrier is not box and box.x == box.x2:
+                        vertical_strokes.append((box.x, barrier))
+                    for e in candidates:
+                        e["movable"] = False
+        movable = []
+        for e in equations:
+            boxes = [visible_box(obj) for _, _, obj in e["objects"]]
+            occupied = [occupied_box(obj) for _, _, obj in e["objects"]]
+            if e["movable"] and boxes and all(
+                any(contained(box, l.box) for box in boxes) for l in e["layouts"]
+            ):
+                e["box"] = envelope(occupied)
+                movable.append(e)
+            else:
+                fixed.append(envelope([e["region"], *boxes]))
+
+        from pymupdf import mupdf
+        identity = mupdf.FzMatrix(1, 0, 0, 1, 0, 0)
+        no_stroke = mupdf.FzStrokeState(None)
+
+        @functools.lru_cache(maxsize=4096)
+        def glyph_bounds(font: Any, char: str) -> Any:
+            # 此版本的 Font.glyph_bbox 对部分嵌入字体返回整套字体的外框。
+            outline = mupdf.fz_outline_glyph(font.this, font.has_glyph(ord(char)), identity)
+            return mupdf.fz_bound_path(outline, no_stroke, identity)
+
+        def ink_boxes(placed: list[Any], text_metrics: bool = True) -> list[Any]:
+            boxes = []
+            for u in placed:
+                if u.is_space:
+                    continue
+                if u.unicode:
+                    glyph = glyph_bounds(u.font, u.unicode)
+                    s = u.font_size
+                    bottom = min(glyph.y0, u.font.descender) if text_metrics else glyph.y0
+                    top = max(glyph.y1, u.font.ascender) if text_metrics else glyph.y1
+                    boxes.append(Box(u.x + glyph.x0 * s, u.y + bottom * s,
+                                     u.x + glyph.x1 * s, u.y + top * s))
+                else:
+                    chars, curves, forms = u.render()
+                    boxes.extend((occupied_box(obj) if text_metrics else visible_box(obj))
+                                 for obj in [*chars, *curves, *forms]
+                                 if obj.box and not (getattr(obj, "char_unicode", "") or "").isspace())
+            return boxes
+
+        from typing import NamedTuple
+
+        class BodyMeasure(NamedTuple):
+            height: float
+            above: float
+            below: float
+            overflow: float
+            ink: list[Any]
+
+        def measure(p: Any, units: list[Any], right: float) -> BodyMeasure:
+            # 先在整栏宽度下完整换行，再用原排版器找可接受的底线。
+            b = source_boxes[id(p)]
+            generous = Box(b.x, b.y2 - 16384.0, right, b.y2)
+            def trial(height: float) -> tuple[list[Any], bool]:
+                return instance._layout_typesetting_units(
+                    units, Box(b.x, b.y2 - height, right, b.y2), 1.0, 1.5, p)
+            placed, fits = trial(generous.y2 - generous.y)
+            horizontal = max((max(b.x - u.box.x, u.box.x2 - right) for u in placed), default=0.0)
+            if not fits or not placed:
+                shortage = max(horizontal, max(u.width for u in units) - (right - b.x))
+                return BodyMeasure(0.0, 0.0, 0.0, max(0.0, shortage), [])
+            occupied = ink_boxes(placed)
+            if not occupied:
+                return BodyMeasure(0.0, 0.0, 0.0, 0.0, [])
+            ink = envelope(occupied)
+            height = b.y2 - min(u.box.y for u in placed) + 0.01
+            if not trial(height)[1]:
+                low = height
+                high = generous.y2 - generous.y
+                while high - low > 0.01:
+                    middle = (high + low) / 2
+                    if trial(middle)[1]:
+                        high = middle
+                    else:
+                        low = middle
+                height = high
+            return BodyMeasure(height, max(0.0, ink.y2 - b.y2), b.y2 - ink.y, 0.0, ink_boxes(placed, False))
+
+        def plan(items: list[Any], measurements: dict, top: float, floor: float,
+                 minimum_gap: float, keep_equations: bool, spacing: float,
+                 preserve_body_gaps: bool = False) -> tuple[list, float]:
+            # 从下向上求必须预留的高度，再从上向下选择最接近源位置的可行顶线。
+            # spacing=1 保留全部源间距，0 仅保留最小间距。
+            gaps = []
+            for (a, first), (b, second) in itertools.pairwise(items):
+                body_pair = not isinstance(first, dict) and not isinstance(second, dict)
+                fraction = 1.0 if preserve_body_gaps and body_pair else spacing
+                gaps.append(minimum_gap + fraction * max(0.0, a.y - b.y2 - minimum_gap))
+            gaps.append(0.0)
+            limits = []
+            needed = floor
+            for (box, owner), gap in reversed(list(zip(items, gaps))):
+                height = (box.y2 - box.y if isinstance(owner, dict) else
+                          measurements[id(owner)].above + measurements[id(owner)].below)
+                needed += height + gap
+                if keep_equations and isinstance(owner, dict):
+                    if needed > box.y2 + 0.001:
+                        return [], needed - box.y2
+                    needed = box.y2
+                limits.append(needed)
+            if needed > top + 0.001:
+                return [], needed - top
+            cursor = top
+            result = []
+            for (box, owner), gap, limit in zip(items, gaps, reversed(limits)):
+                chosen = min(cursor, max(box.y2, limit))
+                if isinstance(owner, dict):
+                    if keep_equations and chosen < box.y2 - 0.001:
+                        return [], box.y2 - chosen
+                    result.append((owner, chosen - box.y2))
+                    cursor = chosen - (box.y2 - box.y) - gap
+                else:
+                    m = measurements[id(owner)]
+                    baseline_top = chosen - m.above
+                    result.append((owner, Box(box.x, baseline_top - m.height, right, baseline_top)))
+                    cursor = baseline_top - m.below - gap
+            return result, 0.0
+
+        for left, right, members in columns:
+            area = Box(left, bounds[1], right, bounds[3])
+            member_ids = {id(p) for p, _ in members}
+            hard = [b for b in fixed if min(b.x2, right) >= max(b.x, left)]
+            hard.extend(source_boxes[id(p)] for p, _, _ in entries
+                        if id(p) not in member_ids and overlaps(source_boxes[id(p)], area))
+            column_equations = [e for e in movable if overlaps(e["box"], area)]
+            units_by_id = {}
+            for p, fonts in members:
+                units = instance.create_typesetting_units(p, fonts)
+                if not units or len(units) != body_expected_unit_count(p) or all(u.can_passthrough for u in units):
+                    hard.append(source_boxes[id(p)])
+                else:
+                    units_by_id[id(p)] = units
+            # 贴栏竖线的描边可以伸进栏内空白。只有横向覆盖正文墨迹或公式时，
+            # 才用它的端点分隔整栏；最终位置仍须通过全部硬障碍的碰撞检查。
+            edge_ids = {id(h) for x, h in vertical_strokes
+                        if h.x <= right and h.x2 >= left and not left < x < right}
+            column_measures = {}
+            dividers = hard
+            if edge_ids:
+                column_measures = {id(p): measure(p, units_by_id[id(p)], right)
+                                   for p, _ in members if id(p) in units_by_id}
+                occupied = [e["box"] for e in column_equations]
+                occupied.extend(i for m in column_measures.values() for i in m.ink)
+                dividers = [h for h in hard if id(h) not in edge_ids
+                            or any(min(h.x2, i.x2) > max(h.x, i.x) for i in occupied)]
+            def segment(b: Any, dividers: list = dividers) -> tuple[float, float]:
+                center = mid_y(b)
+                return (min([bounds[3], *[h.y for h in dividers if mid_y(h) >= center]]),
+                        max([bounds[1] + (bounds[3] - bounds[1]) * 0.05,
+                             *[h.y2 for h in dividers if mid_y(h) < center]]))
+            segments = {}
+            for p, fonts in members:
+                if id(p) in units_by_id:
+                    segments.setdefault(segment(source_boxes[id(p)]), []).append((p, fonts))
+            for (upper, lower), group in segments.items():
+                group.sort(key=lambda item: -mid_y(source_boxes[id(item[0])]))
+                equations = [e for e in column_equations if segment(e["box"]) == (upper, lower)]
+                obstacles = [*hard, *[e["box"] for e in column_equations]]
+                initial_fits = True
+                for p, _ in group:
+                    placed, fits = instance._layout_typesetting_units(units_by_id[id(p)], p.box, 1.0, 1.5, p)
+                    if not fits:
+                        initial_fits = False
+                        break
+                    ink = ink_boxes(placed)
+                    if any(overlaps(b, obstacle) for b in ink for obstacle in obstacles):
+                        initial_fits = False
+                        break
+                    obstacles.extend(ink)
+                if initial_fits:
+                    continue
+                items = [(source_boxes[id(p)], p) for p, _ in group]
+                items.extend((e["box"], e) for e in equations)
+                items.sort(key=lambda item: -mid_y(item[0]))
+                gap = min(float(p.pdf_style.font_size) for p, _ in group) * 0.25
+                top = items[0][0].y2 if upper == bounds[3] else upper - 0.02
+                floor = lower + 0.02
+                measurements = {id(p): column_measures.get(id(p)) or measure(p, units_by_id[id(p)], right)
+                                for p, _ in group}
+                # 首末段靠固定障碍的一侧只计与其水平相交的墨迹。短行旁边的
+                # 小对象、检测框里的空白及字体上下行留量均不占用整行。
+                relaxed_top, relaxed_floor = top, floor
+                for index, edge, is_upper in ((0, upper, True), (-1, lower, False)):
+                    b, owner = items[index]
+                    if isinstance(owner, dict) or edge in (bounds[1], bounds[3]):
+                        continue
+                    m = measurements[id(owner)]
+                    barriers = [h for h in hard if (h.y if is_upper else h.y2) == edge]
+                    facing = [i for i in m.ink if any(min(i.x2, h.x2) > max(i.x, h.x)
+                                                    for h in barriers)]
+                    if facing and is_upper:
+                        relaxed_top += max(0.0, m.above - max(0.0, max(i.y2 - b.y2 for i in facing)))
+                    elif facing:
+                        relaxed_floor -= max(0.0, m.below - max(b.y2 - i.y for i in facing))
+                horizontal = max(v.overflow for v in measurements.values())
+                planned = []
+                spaces = ((True, top, floor), (False, top, floor),
+                          (True, relaxed_top, relaxed_floor), (False, relaxed_top, relaxed_floor))
+                # 先穷尽保留相邻两段原距的方案，包括利用公式两侧的空白。
+                # 同样可保留段距时，优先让公式原位，再比较需要挪动公式的方案。
+                for preserve_body_gaps, (fixed_equations, top, floor) in itertools.product((True, False), spaces):
+                    planned, deficit = plan(items, measurements, top, floor, gap, fixed_equations, 1.0)
+                    if planned:
+                        break
+                    tightened = functools.partial(plan, items, measurements, top, floor, 0.25,
+                                                  fixed_equations, preserve_body_gaps=preserve_body_gaps)
+                    planned, deficit = tightened(0.0)
+                    if planned:
+                        low, high = 0.0, 1.0
+                        for _ in range(10):
+                            middle = (low + high) / 2
+                            trial, _ = tightened(middle)
+                            if trial:
+                                low, planned = middle, trial
+                            else:
+                                high = middle
+                        break
+                if deficit > 0 or horizontal > 0:
+                    # 组无解时不移动任何对象；所有正文一起回到源版，避免混排覆盖。
+                    request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
+                    first = group[0][0]
+                    emitted = request_state.setdefault("body_column_overflow_ids", set())
+                    if id(first) not in emitted:
+                        region = Box(left, floor, right, top)
+                        position = request_state.get("paragraph_positions", {}).get(id(first), (page.page_number, 0))
+                        record = {"event": "body_layout_overflow", "reason": "insufficient_column_space",
+                                  "page": int(position[0]) + 1, "paragraph": int(position[1]) + 1,
+                                  "region": _il_box_to_text_box(region, page),
+                                  "overflow_pt": round(horizontal or deficit, 3),
+                                  "axis": "horizontal" if horizontal else "vertical"}
+                        if math.isfinite(record["overflow_pt"]) and record["overflow_pt"] > 0:
+                            logging.getLogger("ztf_body_layout").warning(json.dumps(record, ensure_ascii=False))
+                            emitted.add(id(first))
+                    continue
+                # 最终框再试排，全部成立后一次性提交，字形生成仍由原正文入口负责。
+                prepared = {}
+                from babeldoc.format.pdf.document_il import PdfParagraphComposition
+                # 按最终提交位置独立检查所有硬边、相邻公式和之前落定的段。
+                moving = {id(e) for e in equations}
+                barriers = [*hard, *[e["box"] for e in column_equations if id(e) not in moving]]
+                for owner, target in planned:
+                    if isinstance(owner, dict):
+                        box = owner["box"]
+                        barriers.append(Box(box.x, box.y + target, box.x2, box.y2 + target))
+                for owner, target in planned:
+                    if not isinstance(owner, dict):
+                        units = units_by_id[id(owner)]
+                        placed, fits = instance._layout_typesetting_units(units, target, 1.0, 1.5, owner)
+                        complete = sum(not u.is_space for u in placed) == sum(not u.is_space for u in units)
+                        ink = ink_boxes(placed, False)
+                        if not fits or not complete or any(overlaps(i, h) for i in ink for h in barriers):
+                            break
+                        prepared[id(owner)] = placed
+                        barriers.extend(ink)
+                if len(prepared) != len(group):
+                    request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
+                    position = request_state.get("paragraph_positions", {}).get(id(owner), (page.page_number, 0))
+                    _write_job_log(request_state, {"event": "body_column_preflight_failed",
+                        "reason": "最终试排单元不完整或墨迹侵入相邻对象", "count": len(group),
+                        "page": position[0] + 1, "paragraph": position[1] + 1,
+                        "region": _il_box_to_text_box(target, page)}, api_key)
+                    continue
+                moved_objects = []
+                rendered_groups = {}
+                try:
+                    for p, _ in group:
+                        compositions, curves, forms = [], [], []
+                        for unit in prepared[id(p)]:
+                            chars, unit_curves, unit_forms = unit.render()
+                            compositions.extend(PdfParagraphComposition(pdf_character=c) for c in chars)
+                            curves.extend(unit_curves)
+                            forms.extend(unit_forms)
+                        rendered_groups[id(p)] = (compositions, curves, forms)
+                    for owner, target in planned:
+                        if isinstance(owner, dict):
+                            for attr, index, obj in owner["objects"]:
+                                moved_objects.append((attr, index, shift_object(obj, target)))
+                except (ValueError, TypeError, AttributeError) as error:
+                    request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
+                    _write_job_log(request_state, {"event": "body_column_preflight_failed",
+                        "reason": _bounded_log_reason(str(error), api_key), "count": len(group)}, api_key)
+                    continue
+                request_state.setdefault("body_prelaid_compositions", {}).update(rendered_groups)
+                for owner, target in planned:
+                    if isinstance(owner, dict):
+                        for layout in owner["layouts"]:
+                            layout.box.y += target
+                            layout.box.y2 += target
+                    else:
+                        owner.box = target
+                for attr, index, moved in moved_objects:
+                    getattr(page, attr)[index] = moved
+
     def typesetting_document_two_phase(instance: Any, document: Any) -> None:
         """BabelDOC's render_page shrinks paragraph boxes to resolve overlaps and
         then re-typesets each paragraph independently, which undid a scale
@@ -4290,6 +5027,8 @@ def _install_min_request_patches(
         def run(pbar: Any) -> None:
             instance.preprocess_document(document, pbar)
             deferred_by_page: list[list[tuple[Any, Any, Any]]] = []
+            source_boxes = {id(p): copy.deepcopy(p.box) for page in document.page
+                            for p in page.pdf_paragraph if p.box is not None}
             for page in document.page:
                 instance.translation_config.raise_if_cancelled()
                 page_deferred: list[tuple[Any, Any, Any]] = []
@@ -4308,6 +5047,7 @@ def _install_min_request_patches(
             )
             for page_entries in deferred_by_page:
                 instance.translation_config.raise_if_cancelled()
+                prelayout_body_columns(instance, page_entries, source_boxes)
                 for paragraph, page, fonts in page_entries:
                     instance.render_paragraph(paragraph, page, fonts)
                 if pbar is not None:
@@ -4370,11 +5110,17 @@ def _install_min_request_patches(
                     scale = getattr(paragraph, "optimal_scale", None)
                 try:
                     final_scale = float(scale)
-                    font_size = round(float(paragraph.pdf_style.font_size), 1)
+                    font_size = float(paragraph.pdf_style.font_size)
                 except (TypeError, ValueError, AttributeError):
                     continue
                 by_page.setdefault(page_index, []).append(final_scale)
-                by_class.setdefault(font_size, []).append(final_scale)
+                by_class.setdefault(round(font_size, 2), []).append(final_scale)
+        for item in request_state.get("body_font_class_summary", []):
+            item["overflow_paragraphs"] = sum(
+                id(paragraph) in request_state.get("body_layout_pending", {})
+                and round(paragraph.pdf_style.font_size, 2) == item["original_font_size"]
+                for page in document.page for paragraph in page.pdf_paragraph
+            )
         summary = {
             "classes": [
                 {
@@ -4396,6 +5142,7 @@ def _install_min_request_patches(
                 request_state.get("body_line_spacing", {})
             ),
             "class_policy": request_state.get("body_font_class_summary", []),
+            "pending_paragraphs": len(request_state.get("body_layout_pending", {})),
         }
         request_state["body_font_scale_summary"] = summary
         _write_job_log(
@@ -4406,6 +5153,111 @@ def _install_min_request_patches(
         return result
 
     Typesetting.typesetting_document = typesetting_document_with_scale_log
+
+    original_render_paragraph = Typesetting.render_paragraph
+    original_create_units = Typesetting.create_typesetting_units
+
+    @functools.wraps(original_create_units)
+    def create_body_units_after_render(instance: Any, paragraph: Any, fonts: Any) -> Any:
+        if request_state.get("body_rendered_compositions", {}).get(id(paragraph)) is paragraph.pdf_paragraph_composition:
+            from babeldoc.format.pdf.document_il.midend.typesetting import (
+                TypesettingUnit,
+            )
+
+            units = []
+            for composition in paragraph.pdf_paragraph_composition:
+                if composition.pdf_formula is not None:
+                    units.append(TypesettingUnit(formular=composition.pdf_formula))
+                elif composition.pdf_character is not None:
+                    units.append(TypesettingUnit(char=composition.pdf_character))
+                else:
+                    # 未经渲染的完整来源组合仍由原生入口展开。
+                    return original_create_units(instance, paragraph, fonts)
+            return units
+        return original_create_units(instance, paragraph, fonts)
+
+    Typesetting.create_typesetting_units = create_body_units_after_render
+
+    @functools.wraps(original_render_paragraph)
+    def render_body_at_source_size(instance: Any, paragraph: Any, page: Any, fonts: Any) -> Any:
+        """先完整试排再提交字形；溢出保留待排译文和完整源段，绝不写出半段。"""
+        rendered = request_state.setdefault("body_rendered_compositions", {})
+        if rendered.get(id(paragraph)) is paragraph.pdf_paragraph_composition:
+            return None
+        if not _font_policy_body(paragraph):
+            return original_render_paragraph(instance, paragraph, page, fonts)
+        reason = "原字号空间不足"
+        expected_units = body_expected_unit_count(paragraph)
+        try:
+            units = instance.create_typesetting_units(paragraph, fonts)
+            if not units or len(units) != expected_units:
+                laid_out, fits = [], False
+                reason = "排版单元不完整"
+            elif all(unit.can_passthrough for unit in units):
+                return original_render_paragraph(instance, paragraph, page, fonts)
+            else:
+                laid_out, fits = instance._layout_typesetting_units(
+                    units, paragraph.box, 1.0, 1.5, paragraph,
+                )
+                fits = fits and len(laid_out) == sum(not unit.is_space for unit in units) + sum(
+                    unit.is_space for unit in laid_out
+                )
+        except (ValueError, TypeError, AttributeError) as error:
+            laid_out, fits = [], False
+            reason = _bounded_log_reason(str(error), api_key)
+        if id(paragraph) in request_state.get("body_column_fallback", set()):
+            fits = False
+            reason = "同栏同节可用空间不足"
+        if not fits:
+            pending = request_state.setdefault("body_layout_pending", {})
+            pending.setdefault(id(paragraph), {
+                "paragraph": paragraph, "unicode": paragraph.unicode,
+                "composition": paragraph.pdf_paragraph_composition,
+                "box": copy.deepcopy(paragraph.box), "reason": reason,
+            })
+            snapshot = request_state.get("document_paragraph_snapshots", {}).get(id(paragraph))
+            if snapshot is None or not snapshot[2]:
+                request_state["fatal_kind"] = "layout_pending"
+                request_state["fatal_error"] = "排版待确认：缺少完整原文快照，不能安全写出 PDF。"
+                _record_quality_failure(request_state, paragraph, request_state["fatal_error"],
+                                        {"source_size": paragraph.pdf_style.font_size}, api_key,
+                                        phase="typesetting")
+                raise RuntimeError(request_state["fatal_error"])
+            _, source_text, source_composition = snapshot
+            paragraph.unicode = source_text
+            paragraph.pdf_paragraph_composition = source_composition
+            paragraph.scale = 1.0
+            request_state.get("translated_paragraph_ids", set()).discard(id(paragraph))
+            request_state.setdefault("preserved_paragraph_ids", set()).add(id(paragraph))
+            _record_quality_failure(request_state, paragraph,
+                                    f"排版待确认：{reason}，已保留完整原文，译文留待重排。",
+                                    {"source_size": paragraph.pdf_style.font_size}, api_key,
+                                    phase="typesetting")
+            policy.record_failure(paragraph, f"排版待确认：{reason}，已保留完整原文。")
+            result = original_render_paragraph(instance, paragraph, page, fonts)
+            rendered[id(paragraph)] = paragraph.pdf_paragraph_composition
+            return result
+        # unit.render 也先写临时集合，避免其中一个公式失败时留下部分正文。
+        prepared = request_state.get("body_prelaid_compositions", {}).pop(id(paragraph), None)
+        if prepared is not None:
+            compositions, curves, forms = prepared
+        else:
+            compositions, curves, forms = [], [], []
+            from babeldoc.format.pdf.document_il import PdfParagraphComposition
+
+            for unit in laid_out:
+                chars, unit_curves, unit_forms = unit.render()
+                compositions.extend(PdfParagraphComposition(pdf_character=char) for char in chars)
+                curves.extend(unit_curves)
+                forms.extend(unit_forms)
+        paragraph.pdf_paragraph_composition = compositions
+        paragraph.scale = paragraph.optimal_scale = 1.0
+        page.pdf_curve.extend(curves)
+        page.pdf_form.extend(forms)
+        instance._update_paragraph_render_order(paragraph)
+        rendered[id(paragraph)] = paragraph.pdf_paragraph_composition
+
+    Typesetting.render_paragraph = render_body_at_source_size
 
     @functools.wraps(original_openai)
     def openai_without_retries(*args: Any, **kwargs: Any) -> Any:
@@ -4425,6 +5277,7 @@ def _install_min_request_patches(
         page_font_map: Any = None,
         xobj_font_map: Any = None,
     ) -> Any:
+        prepare_source_body_style(paragraph)
         prepared_cache = request_state.get("preprocessed_results", {})
         if id(paragraph) in prepared_cache:
             result = prepared_cache[id(paragraph)]
@@ -5989,11 +6842,16 @@ def _install_min_request_patches(
             # 分栏双语规划需要区分页眉页脚类保留段落与作者块等其他保留段落。
             request_state["repeated_marginal_ids"] = set(repeated_marginal_ids)
             page_positions: dict[int, tuple[int, int]] = {}
+            source_positions: dict[int, tuple[int, int]] = {}
             for page_index, page in enumerate(docs.page):
+                source_index = getattr(page, "page_number", None)
+                if source_index is None:
+                    source_index = page_index
                 for paragraph_index, paragraph in enumerate(page.pdf_paragraph):
                     page_positions[id(paragraph)] = (page_index, paragraph_index)
-            policy.paragraph_locations = page_positions
-            request_state["paragraph_positions"] = page_positions
+                    source_positions[id(paragraph)] = (source_index, paragraph_index)
+            policy.paragraph_locations = source_positions
+            request_state["paragraph_positions"] = source_positions
 
             flattened: list[dict[str, Any]] = []
             seen_paragraphs: set[int] = set()
@@ -6108,6 +6966,7 @@ def _install_min_request_patches(
                     if pbar is not None:
                         pbar.advance(1)
                     return None, None
+                prepare_source_body_style(paragraph)
                 result = original_pre_translate(
                     translator.il_translator,
                     paragraph,
@@ -6900,23 +7759,97 @@ def _dual_after_layout(
     return _restore_dual_links_after_layout(state, request_state, link_stats, api_key)
 
 
-def _link_warning_message(stats: dict[str, Any]) -> str:
+_LINK_WARNING_REASONS = {
+    "empty_uri", "external_file_link", "launch_link", "unsupported",
+    "named_destination_unresolved", "target_page_unavailable", "missing_destination",
+    "invalid_destination", "output_page_missing", "anchor_not_found",
+    "anchor_not_found_region", "anchor_ambiguous", "page_geometry_changed",
+    "graphics_outside_page", "graphics_not_preserved", "target_page_missing",
+    "target_anchor_ambiguous", "target_anchor_not_found", "target_missing", "restore_error",
+}
+
+
+def _safe_link_warning(stats: dict[str, Any] | None) -> dict[str, Any] | None:
+    """导出链接警告：仅计数、白名单原因及源页左上原点 pt 区域，最多 20 条。
+
+    返回 source/unresolved/unsupported、records、omitted 与可选固定 error；
+    records 含 kind/reason/count 与可选 page/region。未知位置不猜测。
+    """
+    if not isinstance(stats, dict):
+        return None
+
+    def safe_count(value: Any) -> int:
+        return value if type(value) is int and 0 <= value <= 1000000000 else 0
+
+    report = {key: safe_count(stats.get(key)) for key in ("source", "unresolved", "unsupported")}
     if stats.get("error"):
-        return "译文链接恢复失败：" + str(stats["error"]) + "；已记录诊断信息。"
-    if stats.get("mapping_error"):
-        return "链接映射文件写入失败，双语复用信息不可用；已记录诊断信息。"
-    source = int(stats.get("source") or 0)
-    unresolved = int(stats.get("unresolved") or 0)
-    unsupported = int(stats.get("unsupported") or 0)
-    if not unresolved and not unsupported:
+        report["error"] = "restore_error"
+    elif stats.get("mapping_error"):
+        report["error"] = "mapping_error"
+    if not report["unresolved"] and not report["unsupported"] and "error" not in report:
+        return None
+    candidates = []
+    for kind in ("unresolved", "unsupported"):
+        values = stats.get(kind + "_records")
+        if not isinstance(values, (list, tuple)):
+            continue
+        for item in values[:report[kind]]:
+            if not isinstance(item, dict):
+                continue
+            reason = item.get("reason")
+            safe = {
+                "kind": kind,
+                "reason": reason if isinstance(reason, str) and reason in _LINK_WARNING_REASONS else "unclassified",
+                "count": 1,
+            }
+            page = item.get("page")
+            if safe_count(page) > 0:
+                safe["page"] = page
+            region = item.get("region")
+            if (isinstance(region, (list, tuple)) and len(region) == 4
+                    and all(type(value) in (int, float) and abs(value) <= 1000000
+                            and math.isfinite(value) for value in region)
+                    and region[0] < region[2] and region[1] < region[3]):
+                safe["region"] = [round(value, 3) for value in region]
+            candidates.append(safe)
+    # 先为各个已知页保留一处定位，优先该页已知区域，避免早页挤掉选译页。
+    representatives = {}
+    for index, item in enumerate(candidates):
+        page = item.get("page")
+        if page is None:
+            continue
+        previous = representatives.get(page)
+        if previous is None or ("region" not in candidates[previous] and "region" in item):
+            representatives[page] = index
+    selected = list(representatives.values())[:20]
+    chosen = set(selected)
+    for index in range(len(candidates)):
+        if len(selected) == 20:
+            break
+        if index not in chosen:
+            selected.append(index)
+    records = [candidates[index] for index in selected[:20]]
+    report["records"] = records
+    report["omitted"] = report["unresolved"] + report["unsupported"] - len(records)
+    return report
+
+
+def _link_warning_message(stats: dict[str, Any]) -> str:
+    """保留 stdout 兼容摘要；界面使用结构化 link_warning 经 Fluent 显示。"""
+    report = _safe_link_warning(stats)
+    if report is None:
         return ""
     details = []
-    if unresolved:
-        details.append(f"{unresolved} 个未能在译文中定位")
-    if unsupported:
-        details.append(f"{unsupported} 个使用了不支持的目的地类型")
-    return ("共 %d 个原文链接中%s；已记录诊断信息，其余链接已恢复。"
-            % (source, "，".join(details)))
+    if report.get("error") == "restore_error":
+        details.append("译文链接恢复失败，已记录诊断信息。")
+    elif report.get("error") == "mapping_error":
+        details.append("链接映射文件写入失败，双语复用信息不可用；已记录诊断信息。")
+    if report["unresolved"]:
+        details.append(f'{report["unresolved"]} 个未能在译文中定位')
+    if report["unsupported"]:
+        details.append(f'{report["unsupported"]} 个使用了不支持的目的地类型')
+    details.extend(f'第 {item["page"]} 页：{item["reason"]}' for item in report["records"] if "page" in item)
+    return f'共 {report["source"]} 个原文链接；' + "；".join(details)
 
 
 def _requested_output_mode(arguments: list[str]) -> str:
@@ -7107,6 +8040,8 @@ def _result_payload(
                         "mapping_path", "error", "split_layout", "paragraphs")
         } if link_stats else None,
         "table_warnings": [],
+        "link_warning": _safe_link_warning(link_stats),
+        "preservation_warnings": _safe_preservation_warnings(request_state.get("preservation_warnings", [])),
         "dual_links": dual_link_stats,
     }
 
@@ -7147,6 +8082,9 @@ def _finish_degraded_output(
     warning_message = _degraded_output_message(
         failures, translated_paragraphs, count_summary
     )
+    link_message = _link_warning_message(link_stats)
+    if link_message:
+        warning_message += "；" + link_message
     _write_job_log(
         request_state,
         {
@@ -7168,6 +8106,8 @@ def _finish_degraded_output(
                 item["reason"] for item in failures if item.get("page") is None
             ],
             "table_warnings": [],
+            "link_warning": _safe_link_warning(link_stats),
+            "preservation_warnings": _safe_preservation_warnings(request_state.get("preservation_warnings", [])),
             "log_path": job_log_path or None,
         },
         api_key,
@@ -7180,6 +8120,9 @@ def _finish_degraded_output(
             "failed_paragraphs": failed_paragraphs,
             "translated_paragraphs": translated_paragraphs,
             "failures": failures[:20],
+            "links_unresolved": link_stats.get("unresolved", 0),
+            "links_unsupported": link_stats.get("unsupported", 0),
+            "link_warning": _safe_link_warning(link_stats),
             "document_errors": [
                 item["reason"] for item in failures if item.get("page") is None
             ],
@@ -7440,7 +8383,7 @@ def main() -> int:
                 translate_references,
                 api_key,
             )
-            _configure_logging(api_key, policy)
+            _configure_logging(api_key, policy, request_state)
             _install_synchronous_log_capture(babeldoc_main, policy)
 
             try:
@@ -7468,6 +8411,24 @@ def main() -> int:
             formatted_traceback = traceback.format_exc()
             print(_redact(formatted_traceback, api_key), file=sys.stderr, flush=True)
             exit_code = 1
+
+        # 缺少源段快照时没有安全产物；必须在扫描历史文件及后处理前失败。
+        if request_state.get("fatal_kind") == "layout_pending":
+            failures = [
+                {"page": item.get("page"), "paragraph": item.get("paragraph"),
+                 "reason": _bounded_log_reason(item.get("reason", ""), api_key)}
+                for item in request_state.get("quality_failures", {}).values()
+            ]
+            details = {
+                "kind": "layout_pending", "requests": request_budget.requests,
+                "planned": request_budget.planned, "failures": failures,
+            }
+            _write_job_log(request_state, {"event": "job_finished", "outcome": "failed", **details}, api_key)
+            _emit("ZTF_ERROR ", {
+                **details, "message": request_state["fatal_error"],
+                "failed_paragraphs": len(failures), "log_path": job_log_path or None,
+            }, api_key)
+            return 1
 
         output_directory = ""
         arguments = sys.argv[1:]
@@ -7699,33 +8660,24 @@ def main() -> int:
         if decision and decision["kind"] == "warning":
             warning_messages.append(str(decision["message"]))
             warning_failed += int(decision.get("failed_paragraphs") or 0)
+        link_message = _link_warning_message(link_stats)
+        if link_message:
+            warning_messages.append(link_message)
         if warning_messages:
             _emit(
                 "ZTF_WARNING ",
                 {
                     "message": "；".join(warning_messages),
                     "failed_paragraphs": warning_failed,
+                    "links_unresolved": link_stats.get("unresolved", 0),
+                    "links_unsupported": link_stats.get("unsupported", 0),
+                    "link_warning": _safe_link_warning(link_stats),
                     "tables": [],
                     "requests": request_budget.requests,
                     "planned": request_budget.planned,
                 },
                 api_key,
             )
-        else:
-            link_message = _link_warning_message(link_stats)
-            if link_message:
-                _emit(
-                    "ZTF_WARNING ",
-                    {
-                        "message": link_message,
-                        "failed_paragraphs": 0,
-                        "links_unresolved": link_stats.get("unresolved", 0),
-                        "links_unsupported": link_stats.get("unsupported", 0),
-                        "requests": request_budget.requests,
-                        "planned": request_budget.planned,
-                    },
-                    api_key,
-                )
         _write_job_log(
             request_state,
             {
@@ -7738,6 +8690,8 @@ def main() -> int:
                 "preserved_layout_paragraphs": len(request_state.get("preserved_paragraph_ids", set())),
                 "body_font_scale_summary": request_state.get("body_font_scale_summary", {}),
                 "table_warnings": [],
+                "link_warning": _safe_link_warning(link_stats),
+                "preservation_warnings": _safe_preservation_warnings(request_state.get("preservation_warnings", [])),
                 "token_param": request_state.get("token_param"),
                 "parameter_adaptations": request_state.get("parameter_adaptations", []),
                 "links": {

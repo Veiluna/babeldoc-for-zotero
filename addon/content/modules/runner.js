@@ -3,6 +3,93 @@
 var ZoteroTranslateFilesRunner = (function () {
   var RUNNER_FILENAME = "ztf_babeldoc_runner.py";
 
+  // 兼容旧报告；每层只接收固定原因、状态和经过验证的数字定位。
+  // 链接报告只接受固定枚举和有限数字；每条代表一个链接，最多 20 条。
+  function sanitizeLinkWarning(value) {
+    if (!value || typeof value !== "object") return null;
+    var linkReasons = new Set([
+      "empty_uri", "external_file_link", "launch_link", "unsupported",
+      "named_destination_unresolved", "target_page_unavailable", "missing_destination",
+      "invalid_destination", "output_page_missing", "anchor_not_found",
+      "anchor_not_found_region", "anchor_ambiguous", "page_geometry_changed",
+      "graphics_outside_page", "graphics_not_preserved", "target_page_missing",
+      "target_anchor_ambiguous", "target_anchor_not_found", "target_missing", "restore_error",
+    ]);
+    var count = function (number) {
+      return Number.isSafeInteger(number) && number >= 0 && number <= 1000000000 ? number : 0;
+    };
+    var safe = { source: count(value.source), unresolved: count(value.unresolved),
+      unsupported: count(value.unsupported), records: [] };
+    if (["restore_error", "mapping_error"].includes(value.error)) safe.error = value.error;
+    if (!safe.unresolved && !safe.unsupported && !safe.error) return null;
+    var used = { unresolved: 0, unsupported: 0 };
+    for (var item of (Array.isArray(value.records) ? value.records.slice(0, 20) : [])) {
+      if (!item || !["unresolved", "unsupported"].includes(item.kind) || used[item.kind] >= safe[item.kind]) continue;
+      var record = { kind: item.kind, reason: linkReasons.has(item.reason) ? item.reason : "unclassified", count: 1 };
+      if (Number.isSafeInteger(item.page) && item.page > 0) record.page = item.page;
+      if (Array.isArray(item.region) && item.region.length === 4
+          && item.region.every(function (number) { return Number.isFinite(number) && Math.abs(number) <= 1000000; })
+          && item.region[0] < item.region[2] && item.region[1] < item.region[3]) {
+        record.region = item.region.map(function (number) { return Math.round(number * 1000) / 1000; });
+      }
+      safe.records.push(record);
+      used[item.kind]++;
+    }
+    safe.omitted = safe.unresolved + safe.unsupported - safe.records.length;
+    return safe;
+  }
+
+  function sanitizePreservationWarnings(values) {
+    var reasons = new Set([
+      "ambiguous_prose_ownership", "page_background_boundary", "overlapping_graphic_boundaries",
+      "unconfirmed_text_band", "unsupported_label_glyphs", "label_insertion_failed",
+      "unsupported_row_glyphs", "ambiguous_row_correspondence", "row_measurement_failed",
+      "row_target_outside_figure", "redaction_failed", "row_insertion_failed",
+      "unconfirmed_graphic_ownership", "overlapping_row_targets", "redaction_intersects_non_target",
+      "row_target_occupied", "redaction_intersects_annotation", "label_target_occupied",
+      "label_target_outside_figure", "region_snapshot_failed", "region_rollback_failed",
+      "region_write_failed_rolled_back", "mixed_prose_composition", "explicit_formula_ownership",
+      "unsupported_prose_character", "unsupported_prose_style", "insufficient_prose_anchors",
+      "missing_page_geometry", "insufficient_column_space",
+    ]);
+    var events = new Set(["figure_text_preserved", "formula_source_preserved", "formula_source_pending",
+      "body_layout_overflow"]);
+    var seenOverflows = new Set();
+    return (Array.isArray(values) ? values : []).filter(function (item) {
+      if (!item || !events.has(item.event) || !Number.isSafeInteger(item.page) || item.page <= 0) return false;
+      if (item.event === "body_layout_overflow") {
+        if (item.reason !== "insufficient_column_space"
+            || !Number.isSafeInteger(item.paragraph) || item.paragraph <= 0
+            || !Array.isArray(item.region) || item.region.length !== 4 || !item.region.every(Number.isFinite)
+            || item.region[0] >= item.region[2] || item.region[1] >= item.region[3]
+            || !Number.isFinite(item.overflow_pt) || item.overflow_pt <= 0
+            || !["horizontal", "vertical"].includes(item.axis)) return false;
+        var key = item.page + ":" + item.paragraph;
+        if (seenOverflows.has(key)) return false;
+        seenOverflows.add(key);
+      }
+      return true;
+    }).map(function (item) {
+      var reason = reasons.has(item.reason) ? item.reason : "unclassified";
+      var status = "pending_confirmation";
+      if (item.event === "figure_text_preserved" && ![
+        "unclassified", "region_rollback_failed", "label_insertion_failed", "redaction_failed", "row_insertion_failed",
+      ].includes(reason)) status = "layout_preserved";
+      if (item.event === "formula_source_preserved" && [
+        "unsupported_prose_character", "unsupported_prose_style",
+      ].includes(reason)) status = "source_preserved";
+      var safe = { event: item.event, page: item.page, count: 1, reason: reason, status: status };
+      if (Number.isSafeInteger(item.paragraph) && item.paragraph > 0) safe.paragraph = item.paragraph;
+      if (Array.isArray(item.region) && item.region.length === 4 && item.region.every(Number.isFinite)
+          && item.region[0] < item.region[2] && item.region[1] < item.region[3]) safe.region = item.region.slice();
+      if (item.event === "body_layout_overflow") {
+        safe.overflow_pt = item.overflow_pt;
+        safe.axis = item.axis;
+      }
+      return safe;
+    });
+  }
+
   function redact(value, apiKey) {
     return ZoteroTranslateFilesConfig.redact(value, apiKey);
   }
@@ -324,6 +411,8 @@ var ZoteroTranslateFilesRunner = (function () {
       var eventErrorKind = "";
       var warning = null;
       var linkStats = null;
+      var preservationWarnings = [];
+      var linkWarning = null;
 
       function handleProtocolLine(rawLine) {
         var line = rawLine.replace(/\r$/, "");
@@ -364,6 +453,10 @@ var ZoteroTranslateFilesRunner = (function () {
             // UI updates must not prevent the child process from being drained.
           }
         } else if (marker === "ZTF_RESULT ") {
+          if (event.link_warning) linkWarning = sanitizeLinkWarning(event.link_warning);
+          if (Array.isArray(event.preservation_warnings)) {
+            preservationWarnings = sanitizePreservationWarnings(event.preservation_warnings);
+          }
           if (event.mono) resultPath = String(event.mono);
           if (event.dual) resultDualPath = String(event.dual);
           var resultRequests = event.requests == null ? NaN : Number(event.requests);
@@ -400,6 +493,7 @@ var ZoteroTranslateFilesRunner = (function () {
           eventError = redact(errorDetail, apiKey);
           eventErrorKind = String(event.kind || "");
         } else if (marker === "ZTF_WARNING ") {
+          if (event.link_warning) linkWarning = sanitizeLinkWarning(event.link_warning);
           var failedParagraphs = Number(event.failed_paragraphs);
           var warningTables = [];
           if (Array.isArray(event.tables)) {
@@ -538,6 +632,8 @@ var ZoteroTranslateFilesRunner = (function () {
         outputPath: artifacts[0].path,
         outputPaths: artifacts,
         warning: warning,
+        preservationWarnings: preservationWarnings,
+        linkWarning: linkWarning,
         requestCount: requestCount,
         repairRequestCount: repairRequestCount,
         fragmentItemCount: fragmentItemCount,

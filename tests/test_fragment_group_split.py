@@ -80,12 +80,17 @@ def _fake_modules():
                 "generate_fallback_line_layout_for_page": _unused,
             }),
         },
+        "babeldoc.format.pdf.document_il.midend.paragraph_finder": {
+            "ParagraphFinder": type("ParagraphFinder", (), {
+                "_group_characters_into_paragraphs": _unused,
+            }),
+        },
         "babeldoc.format.pdf.document_il.midend.typesetting": {
             "Typesetting": type("Typesetting", (), {
                 name: _unused for name in (
                     "_layout_typesetting_units", "_get_optimal_scale",
                     "preprocess_document", "typesetting_document", "render_page",
-                    "render_paragraph",
+                    "render_paragraph", "create_typesetting_units",
                 )
             }),
         },

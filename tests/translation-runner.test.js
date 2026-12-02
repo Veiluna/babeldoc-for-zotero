@@ -123,6 +123,8 @@ function makeHarness(options = {}) {
             options.fragmentItemCount == null ? {} : { fragment_item_count: options.fragmentItemCount },
             options.logPath == null ? {} : { log_path: options.logPath },
             options.links == null ? {} : { links: options.links },
+            options.preservationWarnings == null ? {} : { preservation_warnings: options.preservationWarnings },
+            options.linkWarning == null ? {} : { link_warning: options.linkWarning },
           )) + "\r\n";
       const warningLine = options.warning
         ? "ZTF_WARNING " + JSON.stringify(options.warning) + "\r\n"
@@ -537,6 +539,63 @@ async function fallsBackToAvailableOutputMode() {
 }
 
 (async () => {
+  for (const path of ["result", "warning", "degraded"]) {
+    const raw = { source: 50, unresolved: 49, unsupported: 1,
+      error: "SECRET error", omitted: 500, body: "SECRET BODY",
+      records: [{ kind: "unresolved", page: 5, reason: "anchor_ambiguous",
+        region: [10, 20, 100, 60], count: 1, uri: "https://SECRET.example" },
+      { kind: "unsupported", page: 9, reason: "external_file_link", count: 1 },
+      ...Array.from({ length: 50 }, () => ({ kind: "unresolved", page: true,
+        region: [1, 2, 3, null], reason: "SECRET", count: 1 }))] };
+    const harness = makeHarness(path === "result" ? { linkWarning: raw } : {
+      warning: { link_warning: raw, degraded: path === "degraded", failed_paragraphs: 0,
+        message: "SECRET arbitrary diagnostic" },
+    });
+    const result = await harness.runner.translate(harness.item);
+    const report = JSON.parse(JSON.stringify(result.linkWarning));
+    assert.equal(report.records.length, 20);
+    assert.equal(report.omitted, 30);
+    assert.equal(report.error, undefined);
+    assert.deepEqual(report.records[0], { kind: "unresolved", page: 5,
+      region: [10, 20, 100, 60], reason: "anchor_ambiguous", count: 1 });
+    assert.deepEqual(report.records[2], { kind: "unresolved", reason: "unclassified", count: 1 });
+    assert.ok(!JSON.stringify(report).includes("SECRET"));
+    if (result.warning) assert.equal(result.warning.failed_paragraphs, 0);
+  }
+  for (const degraded of [false, true]) {
+    const overflow = { event: "body_layout_overflow", reason: "insufficient_column_space",
+      page: 5, paragraph: 12, region: [10, 20, 100, 60], overflow_pt: 12.375, axis: "vertical" };
+    const horizontal = { ...overflow, paragraph: 13, overflow_pt: 2.25, axis: "horizontal" };
+    const invalid = Object.entries({ page: [0, true], paragraph: [0, true, null],
+      region: [[3, 2, 1, 4], [1, 2, 3, null], null],
+      overflow_pt: [0, -1, null, true, "12"], axis: ["diagonal", null], reason: ["SECRET reason"],
+    }).flatMap(([key, values]) => values.map(value => ({ ...overflow, [key]: value })));
+    const harness = makeHarness({ preservationWarnings: [overflow,
+      { ...overflow, overflow_pt: 14 }, horizontal, ...invalid].map(item => ({ ...item,
+      body: "SECRET BODY", path: "SECRET PATH", status: "source_preserved" })),
+      warning: degraded ? { degraded: true, failed_paragraphs: 1 } : null });
+    const result = await harness.runner.translate(harness.item, {});
+    assert.deepEqual(JSON.parse(JSON.stringify(result.preservationWarnings)),
+      [overflow, horizontal].map(item => ({ ...item, count: 1, status: "pending_confirmation" })));
+    assert.ok(!JSON.stringify(result.preservationWarnings).includes("SECRET"));
+    await result.cleanup();
+  }
+  for (const degraded of [false, true]) {
+    const warnings = [{ event: "formula_source_preserved", page: 5, status: "source_preserved",
+      reason: "unsupported_prose_style", paragraph: 3, region: [1, 2, 3, 4], count: 1 },
+    { event: "formula_source_pending", page: 5, reason: "mixed_prose_composition",
+      status: "pending_confirmation", count: 1 }];
+    const harness = makeHarness({ preservationWarnings: [...warnings,
+      { event: "figure_text_preserved", page: 5, reason: "SECRET custom reason",
+        status: "source_preserved", paragraph_start: "SECRET password", body: "SECRET body" }],
+      warning: degraded ? { degraded: true, failed_paragraphs: 1 } : null });
+    const result = await harness.runner.translate(harness.item, {});
+    assert.deepEqual(JSON.parse(JSON.stringify(result.preservationWarnings)), [...warnings,
+      { event: "figure_text_preserved", page: 5, count: 1, reason: "unclassified",
+        status: "pending_confirmation" }]);
+    assert.ok(!JSON.stringify(result.preservationWarnings).includes("SECRET"));
+    await result.cleanup();
+  }
   await copiesResourcesLaunchesSafelyAndParsesProgress();
   await timingMarkerFollowsInstalledResources();
   await supportsBilingualOutputs();

@@ -40,6 +40,19 @@ TOKENS = {
 URI = "https://example.org/code"
 
 
+def _prepare_test_profile(destination: Path) -> tuple[Path, Path]:
+    """复用既有套件的本地资产副本，为链接测试隔离可写数据库与缓存。"""
+    from test_inline_formulas_e2e import _link_test_asset, _test_asset_template
+
+    profile = destination / "profile"
+    cache = profile / ".cache/babeldoc"
+    template = _test_asset_template()
+    for folder in ("fonts", "models", "cmap", "tiktoken"):
+        if not (cache / folder).exists():
+            shutil.copytree(template / folder, cache / folder, copy_function=_link_test_asset)
+    return profile, cache
+
+
 class LinkHandler(MockOpenAIHandler):
     def do_POST(self) -> None:
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -140,6 +153,7 @@ def write_fixture(path: Path) -> None:
 
 
 def run_translation(source: Path) -> tuple[subprocess.CompletedProcess, dict | None]:
+    profile, cache = _prepare_test_profile(ARTIFACTS)
     server = MockOpenAIServer(("127.0.0.1", 0), LinkHandler)
     server.inputs = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -149,20 +163,18 @@ def run_translation(source: Path) -> tuple[subprocess.CompletedProcess, dict | N
         if not key.startswith("ZTF_") and "API_KEY" not in key.upper()
     }
     environment.update({
+        "USERPROFILE": str(profile.resolve()),
+        "TIKTOKEN_CACHE_DIR": str(cache / "tiktoken"),
         "ZTF_OPENAI_API_KEY": "mock-test-key",
         "ZTF_JOB_LOG_PATH": str(ARTIFACTS / "job.jsonl"),
+        "ZTF_TIMING": "1",
         "PYTHONIOENCODING": "utf-8",
     })
     deployed = ARTIFACTS / "deployed"
-    deployed.mkdir(exist_ok=True)
-    shutil.copyfile(RUNNER, deployed / RUNNER.name)
-    for helper in (
-        "ztf_inline_formulas.py", "ztf_style_guards.py",
-        "ztf_links.py",
-        "ztf_figure_background.py", "ztf_split_types.py",
-        "ztf_timing.py",
-    ):
-        shutil.copyfile(ROOT / "addon/content/python" / helper, deployed / helper)
+    shutil.copytree(
+        RUNNER.parent, deployed, dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     command = [
         sys.executable, str(deployed / RUNNER.name),
         "--files", str(source),

@@ -1,22 +1,23 @@
-"""Restore figure-internal labels and right-align translated row labels.
+"""在已确认的图形边界内恢复标签，并对齐对应的中文行标签。
 
-BabelDOC 0.6.4 drops some heatmap axis labels when it converts figure text into
-layout elements (visible even with --skip-translation).  The labels are mostly
-identifiers (A-Acc-Chr1, W-All-Mul1), so the correct output keeps them verbatim
-at their original positions.  Translated row labels next to a figure lose the
-source right alignment; this module re-anchors those labels to the source right
-edge.
+输入为原文及译文 PDF（或已打开文档），输出为计数及原位修复的译文。
+边界须有可识别的折线或热图轴布局佐证；无法确认归属时保持原版面，记录
+页码与区域。整区计划通过后才写入，写回异常恢复原对象，文件入口通过临时
+文件原子替换，不发起网络请求。
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import os
 import re
+from itertools import pairwise
 from typing import Any
 
 import pymupdf
-
+from pymupdf import mupdf
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ALNUM_RE = re.compile(r"[0-9A-Za-z]")
@@ -36,8 +37,8 @@ def _is_short_label(value: str) -> bool:
     return bool(_LABEL_RE.fullmatch(text)) or len(text.split()) <= 4
 
 
-def _figure_regions(page: pymupdf.Page) -> list[pymupdf.Rect]:
-    """Cluster short text blocks into figure-like horizontal bands."""
+def _text_regions(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """仅筛选待报告的短文字带，不能将其作为图的归属证据。"""
     blocks = []
     for block in page.get_text("blocks"):
         text = _text(block[4])
@@ -74,6 +75,106 @@ def _figure_regions(page: pymupdf.Page) -> list[pymupdf.Rect]:
     return regions
 
 
+def _diagnostic(page: pymupdf.Page, region: pymupdf.Rect, reason: str) -> None:
+    """只记录定位与原因，不记录论文正文或路径。"""
+    logging.getLogger(__name__).warning(json.dumps({
+        "event": "figure_text_preserved", "page": page.number + 1,
+        "region": [round(value, 2) for value in region],
+        "reason": reason, "count": 1,
+    }))
+
+
+def _figure_regions(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """边界只用于筛选；折线或热图单元及外侧轴标签共同确认图归属。"""
+    drawings = page.get_drawings()
+    candidates = [pymupdf.Rect(item["bbox"]) for item in page.get_image_info()]
+    candidates.extend(page.cluster_drawings(drawings=drawings))
+    regions = []
+    unconfirmed = []
+    for candidate in candidates:
+        region = pymupdf.Rect(candidate) & page.rect
+        if (not all(math.isfinite(value) for value in region)
+                or region.width < 40 or region.height < 40):
+            continue
+        # 整页底图不能证明其中任意正文属于图内标签。
+        if region.get_area() >= page.rect.get_area() * 0.9:
+            _diagnostic(page, region, "page_background_boundary")
+            continue
+        if not _confirmed_plot(page, region, drawings):
+            unconfirmed.append(region)
+            continue
+        if any(region in other for other in regions):
+            continue
+        regions = [other for other in regions if other not in region]
+        regions.append(region)
+    # 互相交叠但互不包含的图框无法唯一归属，整块保留。
+    ambiguous = [region for region in regions if any(
+        other != region and (region & other).get_area() > 0
+        for other in regions
+    )]
+    for region in ambiguous:
+        _diagnostic(page, region, "overlapping_graphic_boundaries")
+    regions = [region for region in regions if region not in ambiguous]
+    for region in unconfirmed:
+        if not any(region in confirmed for confirmed in regions):
+            _diagnostic(page, region, "unconfirmed_graphic_ownership")
+    for region in _text_regions(page):
+        text_bounds = pymupdf.Rect(region.x0 + 2, region.y0 + 2, region.x1 - 2, region.y1 - 2)
+        if not any(text_bounds in confirmed for confirmed in regions):
+            _diagnostic(page, region, "unconfirmed_text_band")
+    return regions
+
+
+def _confirmed_plot(page: pymupdf.Page, region: pymupdf.Rect, drawings: list[dict]) -> bool:
+    """保守支持数据折线和热图；装饰框、网格及单独位图不证明标签归属。"""
+    cells = []
+    colors = set()
+    has_curve = False
+    for drawing in drawings:
+        if pymupdf.Rect(drawing["rect"]) not in region:
+            continue
+        segments = [item for item in drawing["items"] if item[0] == "l"]
+        # 一条跨越绘图区的折线仍可能是装饰，还需独立的轴刻度。
+        if (len(segments) >= 2
+                and all(first[2] == second[1] for first, second in pairwise(segments))
+                and drawing["rect"].width >= region.width / 2
+                and any(abs(item[1].x - item[2].x) > 1
+                        and abs(item[1].y - item[2].y) > 1 for item in segments)):
+            has_curve = True
+        if drawing.get("fill") is not None:
+            for item in drawing["items"]:
+                if item[0] == "re" and pymupdf.Rect(item[1]).get_area() < region.get_area() / 4:
+                    cells.append(pymupdf.Rect(item[1]))
+                    colors.add(tuple(drawing["fill"]))
+    if has_curve:
+        ticks = [line for line in _source_lines(page, region)
+                 if abs(line["angle"]) < 1 and re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", line["text"])]
+        for index, first in enumerate(ticks):
+            for second in ticks[index + 1:]:
+                if first["text"] == second["text"]:
+                    continue
+                a, b = first["origin"], second["origin"]
+                if (abs(a.y - b.y) <= 2 and region.y1 - min(a.y, b.y) <= region.height * 0.2
+                        and abs(a.x - b.x) >= region.width * 0.3):
+                    return True
+                if (abs(a.x - b.x) <= 2 and max(a.x, b.x) - region.x0 <= region.width * 0.2
+                        and abs(a.y - b.y) >= region.height * 0.3):
+                    return True
+    # 热图必须有二维彩色单元和位于单元矩阵外的多个斜向轴标签。
+    # 表格网格、统一底色及框内正文均不足以确认，保持原样并报告。
+    if len(cells) < 16 or len(colors) < 4:
+        return False
+    matrix = pymupdf.Rect(cells[0])
+    for cell in cells[1:]:
+        matrix |= cell
+    if len({round(cell.x0, 1) for cell in cells}) < 4 or len({round(cell.y0, 1) for cell in cells}) < 4:
+        return False
+    axes = [line for line in _source_lines(page, region)
+            if 5 < abs(line["angle"]) < 85 and _LABEL_RE.fullmatch(line["text"])
+            and (line["rect"] & matrix).get_area() == 0]
+    return len(axes) >= 4
+
+
 def _shift(rect: pymupdf.Rect, dx: float, dy: float) -> pymupdf.Rect:
     return pymupdf.Rect(rect.x0 + dx, rect.y0 + dy, rect.x1 + dx, rect.y1 + dy)
 
@@ -87,16 +188,6 @@ def _overlaps(first: pymupdf.Rect, second: pymupdf.Rect,
         and first.y0 < second.y1 + tolerance
         and first.y1 > second.y0 - tolerance
     )
-
-
-def _vertical_overlap_ratio(first: pymupdf.Rect,
-                            second: pymupdf.Rect) -> float:
-    """Fraction of *first*'s height that lies inside *second*."""
-    height = first.y1 - first.y0
-    if height <= 0:
-        return 0.0
-    overlap = min(first.y1, second.y1) - max(first.y0, second.y0)
-    return max(0.0, overlap) / height
 
 
 _ASCII_RUN_RE = re.compile(r"[ -~]+")
@@ -125,24 +216,30 @@ def _mixed_width(text: str, size: float) -> float:
 
 
 def _insert_mixed_text(page: pymupdf.Page, point: pymupdf.Point,
-                       text: str, size: float) -> None:
+                       text: str, size: float) -> list[tuple[str, pymupdf.Point]]:
     x = float(point.x)
+    runs = []
     for run, fontname in _mixed_runs(text):
-        page.insert_text(
-            (x, point.y), run, fontname=fontname, fontsize=size,
+        origin = pymupdf.Point(x, point.y)
+        written = page.insert_text(
+            origin, run, fontname=fontname, fontsize=size,
             color=(0, 0, 0),
         )
+        if written != 1:
+            raise RuntimeError("incomplete figure text run")
+        runs.append((run, origin))
         x += pymupdf.get_text_length(run, fontname=fontname, fontsize=size)
+    return runs
 
 
 def _source_lines(page: pymupdf.Page, region: pymupdf.Rect) -> list[dict]:
     lines = []
-    try:
-        data = page.get_text("dict", clip=region)
-    except Exception:
-        return lines
+    # clip 会把越框正文截成短标签；先取完整行，再要求整行位于图内。
+    data = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
     for block in data.get("blocks", []):
         for line in block.get("lines", []):
+            if pymupdf.Rect(line["bbox"]) not in region:
+                continue
             text = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
             if not text or not _ALNUM_RE.search(text) or len(text) > 60:
                 continue
@@ -153,9 +250,246 @@ def _source_lines(page: pymupdf.Page, region: pymupdf.Rect) -> list[dict]:
                 "text": _text(text),
                 "rect": pymupdf.Rect(line["bbox"]),
                 "size": float(span.get("size") or 8.0),
+                "font": pymupdf.Base14_fontdict.get(span.get("font", "").lower(), "helv"),
                 "angle": angle,
+                "origin": pymupdf.Point(span["origin"]),
+                "simple": all(
+                    abs(float(item.get("size") or 8.0) - float(span.get("size") or 8.0)) < 0.01
+                    and not any(name in item.get("font", "").lower()
+                                for name in ("math", "symbol", "dingbats"))
+                    for item in line.get("spans", [])
+                ),
             })
     return lines
+
+
+def _output_lines(page: pymupdf.Page) -> list[dict]:
+    """提取完整行及逐字形边界；行号只用于当前修复计划内的目标确认。"""
+    lines = []
+    data = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    for block in data.get("blocks", []):
+        for line in block.get("lines", []):
+            chars = [char for span in line["spans"] for char in span["chars"]]
+            lines.append({
+                "text": _text("".join(char["c"] for char in chars)),
+                "rect": pymupdf.Rect(line["bbox"]), "chars": chars,
+                "spans": line["spans"], "dir": line.get("dir", (1, 0)),
+            })
+    return lines
+
+
+def _local_label_match(line: dict, existing: dict, offset_x: float) -> bool:
+    """同名标签仍按各自的预期基线位置及方向独立判重。"""
+    if line["text"] != existing["text"] or not existing["spans"]:
+        return False
+    origin = existing["spans"][0]["origin"]
+    angle = math.degrees(math.atan2(-existing["dir"][1], existing["dir"][0]))
+    return (abs(origin[0] - line["origin"].x - offset_x) <= 2
+            and abs(origin[1] - line["origin"].y) <= 2
+            and abs((angle - line["angle"] + 180) % 360 - 180) <= 1)
+
+
+def _snapshot_objects(document: pymupdf.Document) -> list[tuple[str, bytes | None]]:
+    """保存原对象及原始流，异常时恢复同一文档，避免替换页面破坏链接。"""
+    return [(document.xref_object(xref), document.xref_stream_raw(xref))
+            for xref in range(1, document.xref_length())]
+
+
+def _rollback_objects(page: pymupdf.Page, snapshot: list[tuple[str, bytes | None]]) -> None:
+    """还原已存在对象；新增而不再引用的对象由文件入口保存时回收。"""
+    document = page.parent
+    for xref, (definition, stream) in enumerate(snapshot, 1):
+        if (document.xref_object(xref) == definition
+                and document.xref_stream_raw(xref) == stream):
+            continue
+        document.update_object(xref, definition, page=page if xref == page.xref else None)
+        if stream is not None:
+            # 原始流已编码，先原样写入，再恢复原 Filter / DecodeParms。
+            document.update_stream(xref, stream, compress=False)
+            document.update_object(xref, definition)
+
+
+class _LabelDevice(mupdf.FzDevice2):
+    """在原生绘图设备上回放裁剪与图形状态，只着墨指定位置的 PDF 字形。"""
+
+    def __init__(self, draw, chars, cookie) -> None:
+        super().__init__()
+        target = self.draw = draw.m_internal
+        self.cookie = cookie
+        self.chars = {}
+        for index, (unicode, origin) in enumerate(chars):
+            self.chars.setdefault(unicode, []).append((index, origin))
+        self.paints = [{} for _ in chars]
+        for operation in ("clip_path", "clip_stroke_path", "clip_text", "clip_stroke_text",
+                          "clip_image_mask", "pop_clip", "begin_group", "end_group",
+                          "render_flags", "set_default_colorspaces"):
+            # 代理相同签名的 MuPDF 图形状态指令；绘图设备自身维护嵌套裁剪栈。
+            forward = getattr(mupdf, "ll_fz_" + operation)
+            setattr(self, operation, lambda ctx, *args, call=forward: call(target, *args)
+                    if not cookie.abort() else None)
+            getattr(self, "use_virtual_" + operation)()
+        self.use_virtual_fill_text()
+        self.use_virtual_stroke_text()
+        self.use_virtual_begin_mask()
+        self.use_virtual_begin_tile()
+
+    def begin_mask(self, ctx, *args):
+        # 软蒙版与平铺还需要回放其他绘制内容，当前不能逐标签证明。
+        self.cookie.set_abort()
+
+    def begin_tile(self, ctx, *args):
+        self.cookie.set_abort()
+        return 0
+
+    def _selected(self, text, ctm, operation):
+        """同一次文字绘制可含多行；复制实际字形 ID、字体及矩阵，不重新排字。"""
+        selected = mupdf.FzText()
+        matched = False
+        span = text.head
+        while span:
+            items = mupdf.FzTextSpan(span)
+            for i in range(span.len):
+                item = items.items(i)
+                if item.ucs not in self.chars:
+                    continue
+                point = mupdf.ll_fz_transform_point_xy(item.x, item.y, ctm)
+                indices = [index for index, origin in self.chars[item.ucs]
+                           if math.dist((point.x, point.y), origin) < 0.02]
+                if not indices:
+                    continue
+                paints = self.paints[indices[0]]
+                glyph = int(text.this), int(span.this), i
+                # 同一原生字形容许各一次填充、描边；重绘或位置归属不唯一则放弃。
+                if len(indices) != 1 or operation in paints or (paints and glyph not in paints.values()):
+                    self.cookie.set_abort()
+                    return None
+                paints[operation] = glyph
+                matrix = mupdf.FzMatrix(span.trm)
+                matrix.e, matrix.f = item.x, item.y
+                selected.fz_show_glyph_aux(items.font(), matrix, item.adv, item.gid,
+                                           item.ucs, item.cid, span.wmode, span.bidi_level,
+                                           span.markup_dir, span.language)
+                matched = True
+            span = span.next
+        return selected if matched else None
+
+    def fill_text(self, ctx, text, ctm, colorspace, color, alpha, params):
+        selected = self._selected(text, ctm, "fill")
+        if selected and not self.cookie.abort():
+            n = mupdf.ll_fz_colorspace_n(colorspace)
+            if n > 4:
+                self.cookie.set_abort()
+                return
+            values = [mupdf.floats_getitem(color, i) for i in range(n)]
+            mupdf.ll_fz_fill_text(self.draw, selected.m_internal, ctm, colorspace, values, alpha, params)
+
+    def stroke_text(self, ctx, text, stroke, ctm, colorspace, color, alpha, params):
+        selected = self._selected(text, ctm, "stroke")
+        if selected and not self.cookie.abort():
+            mupdf.ll_fz_stroke_text(self.draw, selected.m_internal, stroke, ctm, colorspace,
+                                    color, alpha, params)
+
+
+def _label_pixels(display, chars, clip, offset_x):
+    """同一源坐标采样格，使用与 Page.get_pixmap 相同的矩阵施加顺序。"""
+    matrix = pymupdf.Matrix(8, 8).pretranslate(-offset_x, 0)
+    box = (clip * matrix).irect
+    pix = pymupdf.Pixmap(pymupdf.csGRAY, box, True)
+    pix.clear_with()
+    draw = mupdf.fz_new_draw_device(pymupdf.JM_matrix_from_py(matrix), pix.this)
+    cookie = mupdf.FzCookie()
+    device = _LabelDevice(draw, chars, cookie)
+    try:
+        mupdf.fz_run_display_list(display.this, device, mupdf.FzMatrix(),
+                                  pymupdf.JM_rect_from_py(clip), cookie)
+    finally:
+        mupdf.fz_close_device(device)
+        mupdf.fz_close_device(draw)
+    if cookie.errors() or cookie.incomplete() or cookie.abort() or not chars or not all(device.paints):
+        raise ValueError("figure glyph paints could not be isolated")
+    return {(pix.x + i % pix.width, pix.y + i // pix.width)
+            for i, alpha in enumerate(pix.samples[1::2]) if alpha > 127}
+
+
+def _new_label_collision(source: pymupdf.Page, output: pymupdf.Page, insertions: list[dict],
+                         drawn: list[pymupdf.Rect], output_chars: list, offset_x: float) -> bool:
+    """缓存相交候选；只有成品着墨交集非空时才渲染对应源标签。"""
+    displays = {}
+    pixels = {}
+    source_lines = None
+
+    def ink(index: int, original: bool) -> set[tuple[int, int]]:
+        nonlocal source_lines
+        key = index, original
+        if key not in pixels:
+            if original not in displays:
+                page = source if original else output
+                displays[original] = page.get_displaylist(annots=False)
+            if original:
+                if source_lines is None:
+                    source_lines = _output_lines(source)
+                line = insertions[index]
+                matches = [item for item in source_lines if item["text"] == line["text"]
+                           and item["spans"] and math.dist(item["spans"][0]["origin"], line["origin"]) < 0.02]
+                if len(matches) != 1:
+                    raise ValueError("ambiguous source figure label")
+                chars = [(ord(ch["c"]), ch["origin"]) for ch in matches[0]["chars"] if not ch.get("synthetic")]
+                clip = _shift(drawn[index], -offset_x, 0)
+            else:
+                chars = output_chars[index]
+                clip = drawn[index]
+            pixels[key] = _label_pixels(displays[original], chars, clip, 0 if original else offset_x)
+        return pixels[key]
+
+    for i, rect in enumerate(drawn):
+        for j in range(i):
+            if not rect.intersects(drawn[j]):
+                continue
+            overlap = ink(i, False) & ink(j, False)
+            if overlap and not (overlap <= ink(i, True) and overlap <= ink(j, True)):
+                return True
+    return False
+
+
+def _written_label_problem(page: pymupdf.Page, first_seqno: int,
+                           expected: list[tuple[str, pymupdf.Point, float, int | None]],
+                           protected: list[pymupdf.Rect], region: pymupdf.Rect,
+                           source: pymupdf.Page, insertions: list[dict], offset_x: float) -> str:
+    """用已排好的 PDF 字形和绘制边界验整区；空串代表可发布本次改动。"""
+    boxes = page.get_bboxlog()
+    spans = [span for span in page.get_texttrace() if span["seqno"] >= first_seqno]
+    if len(spans) != len(expected) or len(boxes) - first_seqno != len(expected):
+        return "region_write_failed_rolled_back"
+    # 同时保护旧文字的实际着墨边缘（如斜体外伸）和原先抽取的文字范围。
+    protected = protected + [pymupdf.Rect(rect) for kind, rect in boxes[:first_seqno]
+                             if kind in ("fill-text", "stroke-text")]
+    row_bounds = []
+    label_ink_bounds = []
+    label_chars = []
+    for span, (text, origin, angle, row_id) in zip(spans, expected):
+        draw_type, drawn = boxes[span["seqno"]]
+        actual = "".join(chr(char[0]) for char in span["chars"])
+        direction = math.degrees(math.atan2(-span["dir"][1], span["dir"][0]))
+        if (draw_type != "fill-text" or actual != text
+                or math.dist(span["chars"][0][2], origin) > 0.02
+                or abs((direction - angle + 180) % 360 - 180) > 0.01):
+            return "region_write_failed_rolled_back"
+        bounds = pymupdf.Rect(drawn) | pymupdf.Rect(span["bbox"])
+        is_row = row_id is not None
+        if bounds.is_empty or bounds not in region:
+            return "row_target_outside_figure" if is_row else "label_target_outside_figure"
+        if any(bounds.intersects(rect) for rect in protected):
+            return "row_target_occupied" if is_row else "label_target_occupied"
+        if any(other_id != row_id and bounds.intersects(rect) for other_id, rect in row_bounds):
+            return "overlapping_row_targets" if is_row else "label_target_occupied"
+        if is_row:
+            row_bounds.append((row_id, bounds))
+        else:
+            label_ink_bounds.append(pymupdf.Rect(drawn))
+            label_chars.append([(c[0], c[2]) for c in span["chars"]])
+    if _new_label_collision(source, page, insertions, label_ink_bounds, label_chars, offset_x):
+        return "label_target_occupied"
+    return ""
 
 
 def _restore_region(source_page: pymupdf.Page, output_page: pymupdf.Page,
@@ -165,163 +499,145 @@ def _restore_region(source_page: pymupdf.Page, output_page: pymupdf.Page,
     source_lines = _source_lines(source_page, region)
     if not source_lines:
         return stats
+    output_lines = _output_lines(output_page)
+    rows = []
+    translated_sources = set()
+    # 在任何写入之前完成整区对应判断。无法证明唯一对应时整区保留。
+    for index, line in enumerate(output_lines):
+        text, rect, spans = line["text"], line["rect"], line["spans"]
+        if not _CJK_RE.search(text) or rect not in output_region:
+            continue
+        if (len(text) > 60 or not spans or line["dir"] != (1.0, 0.0)
+                or any(0xE000 <= ord(char) <= 0xF8FF or ord(char) > 0xFFFF for char in text)
+                or any("math" in span.get("font", "").lower() for span in spans)):
+            _diagnostic(source_page, region, "unsupported_row_glyphs")
+            return stats
+        matches = [source_index for source_index, source in enumerate(source_lines)
+                   if source["angle"] == 0 and source["text"].isascii() and source["simple"]
+                   and _is_short_label(source["text"])
+                   and abs(source["origin"].y - spans[0]["origin"][1]) <= 4
+                   and rect.x0 < source["rect"].x1 + offset_x + 20
+                   and rect.x1 > source["rect"].x0 + offset_x - 50]
+        if len(matches) != 1 or matches[0] in translated_sources:
+            _diagnostic(source_page, region, "ambiguous_row_correspondence")
+            return stats
+        source_index = matches[0]
+        translated_sources.add(source_index)
+        right = source_lines[source_index]["rect"].x1 + offset_x
+        realign = abs(rect.x1 - right) > 2
+        size = float(spans[0]["size"])
+        try:
+            width = _mixed_width(text, size)
+        except (RuntimeError, ValueError, TypeError):
+            _diagnostic(source_page, region, "row_measurement_failed")
+            return stats
+        if not all(math.isfinite(value) for value in (width, size, right)):
+            _diagnostic(source_page, region, "row_measurement_failed")
+            return stats
+        target = pymupdf.Rect(right - width, rect.y0, right, rect.y1)
+        if target not in output_region:
+            _diagnostic(source_page, region, "row_target_outside_figure")
+            return stats
+        rows.append({"index": index, "source": source_index, "rect": rect, "target": target,
+                     "point": pymupdf.Point(right - width, spans[0]["origin"][1]),
+                     "text": text, "size": size, "realign": realign, "force": False})
 
-    # 1) Put back identifier labels that BabelDOC dropped.
-    for line in source_lines:
-        if _CJK_RE.search(line["text"]):
+    # 只有与被翻译源标签在文字、原位及方向上对应的旧英文才是可删目标。
+    # 未知英语片段、数字和旋转标签不靠相交关系推断为残留。
+    fragments = set()
+    for row in rows:
+        for index, line in enumerate(output_lines):
+            if (_local_label_match(source_lines[row["source"]], line, offset_x)
+                    and _overlaps(line["rect"], row["target"], 0)):
+                fragments.add(index)
+                row["force"] = True
+    changed_rows = [row for row in rows if row["realign"] or row["force"]]
+    if any((row["target"] & other["target"]).get_area() > 0
+           for index, row in enumerate(changed_rows) for other in changed_rows[index + 1:]):
+        _diagnostic(source_page, region, "overlapping_row_targets")
+        return stats
+    target_ids = {row["index"] for row in changed_rows} | fragments
+    redactions = [row["rect"] for row in changed_rows] + [output_lines[index]["rect"] for index in fragments]
+    # MuPDF 按字符相交擦除，不按完整行。逐字形检查包括框外长正文。
+    for index, line in enumerate(output_lines):
+        if index in target_ids:
+            continue
+        if any((pymupdf.Rect(char["bbox"]) & rect).get_area() > 0
+               for char in line["chars"] for rect in redactions):
+            _diagnostic(source_page, region, "redaction_intersects_non_target")
+            return stats
+        if any((line["rect"] & row["target"]).get_area() > 0 for row in changed_rows):
+            _diagnostic(source_page, region, "row_target_occupied")
+            return stats
+    # apply_redactions 还会移除相交链接及其他已有 redaction，不能顺带消费。
+    if redactions and (any(annot.type[0] == pymupdf.PDF_ANNOT_REDACT for annot in output_page.annots())
+                       or any((pymupdf.Rect(link["from"]) & rect).get_area() > 0
+                              for link in output_page.get_links() for rect in redactions)):
+        _diagnostic(source_page, region, "redaction_intersects_annotation")
+        return stats
+    insertions = []
+    for index, line in enumerate(source_lines):
+        if index in translated_sources:
+            continue
+        if not line["text"].isascii() or not line["simple"]:
+            _diagnostic(source_page, line["rect"], "unsupported_label_glyphs")
             continue
         if not _is_short_label(line["text"]):
             continue
-        existing = output_page.search_for(line["text"], clip=output_region)
-        if existing:
+        if any(_local_label_match(line, existing, offset_x) for existing in output_lines):
             continue
-        point = pymupdf.Point(
-            line["rect"].x0 + offset_x, line["rect"].y1 - 1.0
-        )
-        angle = float(line.get("angle") or 0.0)
-        try:
-            if abs(angle) <= 5:
-                output_page.insert_text(
-                    point, line["text"], fontname="helv",
-                    fontsize=max(4.0, line["size"]), color=(0, 0, 0),
-                )
-            else:
-                # insert_text 只接受 0/90/180/270；morph 支持任意角度旋转。
-                output_page.insert_text(
-                    point, line["text"], fontname="helv",
-                    fontsize=max(4.0, line["size"]), color=(0, 0, 0),
-                    morph=(point, pymupdf.Matrix(angle)),
-                )
-            stats["restored_labels"] += 1
-        except Exception:
-            continue
-
-    # 2) Re-anchor translated row labels to the source right edge.  While
-    #    doing so, remove leftover English fragments that overlap a Chinese
-    #    row label (BabelDOC keeps the untranslated row text, or this helper
-    #    re-draws it as a short label, underneath the translation).
-    source_right = {}
-    for line in source_lines:
-        y = round(line["rect"].y0 / 3.0)
-        source_right[y] = line["rect"].x1 + offset_x
-    chinese_rows = []
-    for block in output_page.get_text("dict", clip=output_region).get("blocks", []):
-        for line in block.get("lines", []):
-            text = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
-            if not text or not _CJK_RE.search(text) or len(text) > 60:
-                continue
-            rect = pymupdf.Rect(line["bbox"])
-            if not _overlaps(rect, output_region, 0.0):
-                continue
-            nearest = None
-            best = 6.0
-            for key, target in source_right.items():
-                distance = abs(rect.y0 - key * 3.0)
-                if distance <= best:
-                    best = distance
-                    nearest = target
-            span = line.get("spans", [{}])[0]
-            size = max(4.0, float(span.get("size") or 8.0))
-            realign = nearest is not None and abs(rect.x1 - nearest) > 2.0
-            right = nearest if realign else rect.x1
-            try:
-                width = _mixed_width(text, size)
-            except Exception:
-                if realign:
-                    continue
-                width = None
-            if width is None:
-                # The row cannot be redrawn, so never redact fragments that
-                # overlap it: the row would disappear with them.
-                target_rect = rect
-                point = None
-            else:
-                target_rect = pymupdf.Rect(
-                    right - width, rect.y0, right, rect.y1
-                )
-                point = pymupdf.Point(right - width, rect.y1 - 1.0)
-            chinese_rows.append({
-                "rect": rect,
-                "target": target_rect,
-                "point": point,
-                "text": text,
-                "size": size,
-                "realign": realign,
-                "force": False,
-            })
-
-    # Collect horizontal English fragments overlapping a Chinese row label.
-    # get_text("dict", clip=...) may also return lines from blocks that start
-    # on the source half, so require the line bbox itself to sit on the
-    # translated side.  Rotated text (heat-map numbers, 45-degree axis labels,
-    # "Attack phase"), pure numbers and unrelated English are left alone.
-    fragments = []
-    if chinese_rows:
-        for block in output_page.get_text("dict", clip=output_region).get("blocks", []):
-            for line in block.get("lines", []):
-                text = "".join(
-                    span.get("text", "") for span in line.get("spans", [])
-                ).strip()
-                if not text or _CJK_RE.search(text):
-                    continue
-                if len(text) < 2 or len(text) > 60:
-                    continue
-                if not re.search(r"[A-Za-z]", text):
-                    continue
-                direction = line.get("dir") or (1.0, 0.0)
-                angle = math.degrees(
-                    math.atan2(-float(direction[1]), float(direction[0]))
-                )
-                if abs(angle) > 5.0:
-                    continue
-                span = line.get("spans", [{}])[0]
-                if float(span.get("size") or 0.0) < 2.0:
-                    continue
-                rect = pymupdf.Rect(line["bbox"])
-                if not _overlaps(rect, output_region, 0.0):
-                    continue
-                # Require the fragment to sit mostly on the Chinese row.
-                # Merely touching the next table line (a 0.5pt overlap) must
-                # not count, otherwise ordinary table content is removed.
-                hits = [
-                    row for row in chinese_rows
-                    if row["point"] is not None
-                    and _overlaps(rect, row["target"])
-                    and _vertical_overlap_ratio(rect, row["target"]) >= 0.5
-                ]
-                if not hits:
-                    continue
-                fragments.append(rect)
-                for row in hits:
-                    # A fragment is removed with a redaction; redraw the
-                    # Chinese label even if it was already aligned, otherwise
-                    # the redaction would delete it without a replacement.
-                    row["force"] = True
-
-    redactions = [
-        row["rect"] for row in chinese_rows if row["realign"] or row["force"]
-    ] + fragments
-    stats["removed_fragments"] = len(fragments)
-    if redactions:
+        target = _shift(line["rect"], offset_x, 0)
+        if (any((existing["rect"] & target).get_area() > 0 for existing in output_lines)
+                or any((row["target"] & target).get_area() > 0 for row in changed_rows)):
+            _diagnostic(source_page, region, "label_target_occupied")
+            return stats
+        insertions.append(line)
+    if not insertions and not redactions:
+        return stats
+    # 全区写入按一次事务发布计数；失败恢复所有原对象（含流、资源和注释）。
+    # 不启用 journal，以免改变调用者后续 helper 的写入约束。
+    try:
+        snapshot = _snapshot_objects(output_page.parent)
+    except (RuntimeError, ValueError, TypeError):
+        _diagnostic(source_page, region, "region_snapshot_failed")
+        return stats
+    failure_reason = "region_write_failed_rolled_back"
+    try:
         for rect in redactions:
             output_page.add_redact_annot(rect, fill=False)
+        if redactions and not output_page.apply_redactions(images=0, graphics=0):
+            raise RuntimeError("figure text redaction was not applied")
+        first_seqno = len(output_page.get_bboxlog())
+        expected = []
+        for row in changed_rows:
+            runs = _insert_mixed_text(output_page, row["point"], row["text"], row["size"])
+            expected.extend((run, origin, 0, row["index"]) for run, origin in runs)
+        for line in insertions:
+            point = pymupdf.Point(line["origin"].x + offset_x, line["origin"].y)
+            angle = float(line["angle"])
+            morph = (point, pymupdf.Matrix(angle)) if angle else None
+            written = output_page.insert_text(point, line["text"], fontname=line["font"],
+                                              fontsize=line["size"], color=(0, 0, 0), morph=morph)
+            if written != 1:
+                raise RuntimeError("incomplete figure label")
+            expected.append((line["text"], point, angle, None))
+        protected = [line["rect"] for index, line in enumerate(output_lines) if index not in target_ids]
+        problem = _written_label_problem(output_page, first_seqno, expected, protected, output_region,
+                                         source_page, insertions, offset_x)
+        if problem:
+            failure_reason = problem
+            raise ValueError("figure label verification failed")
+    except (RuntimeError, ValueError, TypeError):
         try:
-            # 只删文字：默认 images=2 会擦除重叠图像像素、graphics=1 会删
-            # 完全被覆盖的矢量图，热图下的表格线必须保留。
-            output_page.apply_redactions(images=0, graphics=0)
-        except Exception:
-            return stats
-        for row in chinese_rows:
-            if not (row["realign"] or row["force"]):
-                continue
-            try:
-                _insert_mixed_text(
-                    output_page, row["point"], row["text"], row["size"]
-                )
-                if row["realign"]:
-                    stats["aligned_labels"] += 1
-            except Exception:
-                continue
+            _rollback_objects(output_page, snapshot)
+        except (RuntimeError, ValueError, TypeError):
+            _diagnostic(source_page, region, "region_rollback_failed")
+            raise
+        _diagnostic(source_page, region, failure_reason)
+        return stats
+    stats["restored_labels"] = len(insertions)
+    stats["aligned_labels"] = sum(row["realign"] for row in changed_rows)
+    stats["removed_fragments"] = len(fragments)
     return stats
 
 
@@ -359,28 +675,13 @@ def restore_figure_text_document(source: Any, output: Any) -> dict:
 
 def restore_figure_text(source_path: str, output_path: str) -> dict:
     """Rewrite the translated PDF, restoring figure labels in place."""
-    source = pymupdf.open(source_path)
-    output = pymupdf.open(output_path)
     temporary = output_path + ".figuretmp"
-    saved = False
     try:
-        stats = restore_figure_text_document(source, output)
-        output.save(temporary, garbage=3, deflate=True)
-        output.close()
-        saved = True
+        with pymupdf.open(source_path) as source, pymupdf.open(output_path) as output:
+            stats = restore_figure_text_document(source, output)
+            output.save(temporary, garbage=3, deflate=True)
         os.replace(temporary, output_path)
         return stats
     finally:
-        try:
-            source.close()
-        except Exception:
-            pass
-        try:
-            output.close()
-        except Exception:
-            pass
-        if not saved:
-            try:
-                os.remove(temporary)
-            except OSError:
-                pass
+        if os.path.exists(temporary):
+            os.remove(temporary)

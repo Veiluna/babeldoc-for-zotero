@@ -1358,7 +1358,172 @@ async function elapsedFormatComesFromFluent() {
   await harness.queue.onIdle();
 }
 
+async function formulaPendingWordingIsScopedAndLocalized() {
+  const expectedByLocale = {
+    "zh-CN": { formula: "排版待确认", generic: "结果待确认" },
+    "en-US": { formula: "Layout requires confirmation", generic: "Result requires confirmation" },
+  };
+  for (const [locale, expected] of Object.entries(expectedByLocale)) {
+    const resource = fs.readFileSync(path.join(__dirname,
+      `../addon/locale/${locale}/babeldoc-for-zotero.ftl`), "utf8");
+    for (const degraded of [false, true]) {
+      const harness = makeHarness({
+        locale,
+        formatValue(key, args) {
+          const match = resource.match(new RegExp("^" + key + " = (.+)$", "m"));
+          const value = match ? match[1].replace(/\{ \$(\w+) \}/g,
+            (_, name) => String(args[name])) : "";
+          return Promise.resolve(value);
+        },
+        runner: { async translate() { return {
+          outputPath: "mock.pdf",
+          warning: degraded ? { degraded: true, failed_paragraphs: 1 } : null,
+          preservationWarnings: [
+            { event: "formula_source_pending", page: 5, reason: "mixed_prose_composition",
+              region: [10, 20, 100, 60] },
+            { event: "figure_text_preserved", page: 6, reason: "region_rollback_failed" },
+            { event: "figure_text_preserved", page: 7, reason: "unknown_reason" },
+            { event: "formula_source_preserved", page: 8, reason: "unknown_reason" },
+          ],
+        }; } },
+      });
+      harness.items.set(62, { id: 62 });
+      harness.queue.enqueue([62]);
+      await harness.queue.onIdle();
+      await settleLocalization();
+      const entries = harness.formatValueCalls.filter(call => call.key.endsWith("preservation-entry"));
+      assert.equal(entries.length, 4);
+      const formulaEntry = entries.find(entry => entry.args.page === "5");
+      assert.equal(formulaEntry.args.status, expected.formula, `${locale}, degraded=${degraded}`);
+      assert.match(formulaEntry.args.location, /10, 20, 100, 60/);
+      for (const entry of entries.filter(entry => entry.args.page !== "5")) {
+        assert.equal(entry.args.status, expected.generic);
+      }
+      const text = harness.progressWindows[0].text;
+      assert.ok(text.includes(expected.formula), text);
+      assert.ok(text.includes(expected.generic), text);
+    }
+  }
+}
+
 (async () => {
+  for (const locale of ["zh-CN", "en-US"]) {
+    const resource = fs.readFileSync(path.join(__dirname,
+      `../addon/locale/${locale}/babeldoc-for-zotero.ftl`), "utf8");
+    for (const mode of ["normal", "degraded", "link-only"]) {
+      const harness = makeHarness({ locale, formatValue(key, args = {}) {
+        const match = resource.match(new RegExp("^" + key + " = (.+)$", "m"));
+        return Promise.resolve(match ? match[1].replace(/\{ \$(\w+) \}/g,
+          (_, name) => String(args[name])) : "");
+      }, runner: { async translate() { return { outputPath: "mock.pdf",
+        warning: { degraded: mode === "degraded", failed_paragraphs: mode === "link-only" ? 0 : 1,
+          message: "SECRET arbitrary warning https://SECRET.example" },
+        linkWarning: { source: 50, unresolved: 49, unsupported: 1,
+          error: "mapping_error",
+          records: [{ kind: "unresolved", page: 5, reason: "target_anchor_not_found", count: 1,
+            region: [10, 20, 100, 60], text: "SECRET BODY", uri: "https://SECRET.example" },
+          { kind: "unsupported", page: 9, reason: "external_file_link", count: 1 },
+          ...Array.from({ length: 50 }, () => ({ kind: "unresolved", page: true,
+            region: [1, 2, 3, NaN], reason: "SECRET", count: 1 }))] },
+        preservationWarnings: [{ event: "formula_source_pending", page: 5,
+          reason: "mixed_prose_composition", region: [10, 20, 100, 60] }],
+      }; } } });
+      harness.items.set(65, { id: 65 });
+      harness.queue.enqueue([65]);
+      await harness.queue.onIdle();
+      await settleLocalization();
+      const text = harness.progressWindows[0].text;
+      assert.match(text, locale === "zh-CN" ? /原文链接 50 个：49 个未恢复，1 个不支持/ : /Source links: 50; unrestored: 49; unsupported: 1/);
+      assert.match(text, locale === "zh-CN" ? /第 5 页/ : /Page 5/);
+      assert.match(text, /10, 20, 100, 60/);
+      assert.match(text, locale === "zh-CN" ? /未找到目标文字/ : /Target text was not found/);
+      assert.match(text, locale === "zh-CN" ? /指向外部文件/ : /Link to an external file/);
+      assert.match(text, locale === "zh-CN" ? /链接映射文件写入失败/ : /Could not write the link mapping file/);
+      assert.match(text, locale === "zh-CN" ? /另有 30 个链接未列出定位详情/ : /Location details omitted for 30 more links/);
+      assert.match(text, locale === "zh-CN" ? /排版待确认/ : /Layout requires confirmation/);
+      assert.equal(harness.formatValueCalls.filter(call => call.key.endsWith("link-warning-entry")).length, 20);
+      assert.ok(!text.includes("SECRET") && !text.includes("https://"), text);
+      assert.ok(text.length < 8000, text.length);
+      if (mode === "link-only") assert.ok(!text.includes("段翻译失败"), text);
+    }
+  }
+  for (const locale of ["zh-CN", "en-US"]) {
+    const resource = fs.readFileSync(path.join(__dirname,
+      `../addon/locale/${locale}/babeldoc-for-zotero.ftl`), "utf8");
+    for (const degraded of [false, true]) {
+      const overflow = { event: "body_layout_overflow", reason: "insufficient_column_space",
+        page: 5, paragraph: 12, region: [10, 20, 100, 60], overflow_pt: 12.375, axis: "vertical" };
+      const harness = makeHarness({ locale, formatValue(key, args) {
+        const match = resource.match(new RegExp("^" + key + " = (.+)$", "m"));
+        return Promise.resolve(match ? match[1].replace(/\{ \$(\w+) \}/g,
+          (_, name) => String(args[name])) : "");
+      }, runner: { async translate() { return { outputPath: "mock.pdf",
+        warning: degraded ? { degraded: true, failed_paragraphs: 1 } : null,
+        preservationWarnings: [overflow, { ...overflow, overflow_pt: 14 },
+          { ...overflow, paragraph: 13, overflow_pt: 2.25, axis: "horizontal" },
+          { ...overflow, paragraph: 14, overflow_pt: Infinity },
+          { ...overflow, paragraph: 15, axis: "SECRET direction" },
+          { ...overflow, paragraph: true },
+          { ...overflow, paragraph: 16, region: [1, 2, 3, NaN] }].map(item => ({ ...item,
+            status: "source_preserved", body: "SECRET BODY", path: "SECRET PATH" })),
+      }; } } });
+      harness.items.set(64, { id: 64 });
+      harness.queue.enqueue([64]);
+      await harness.queue.onIdle();
+      await settleLocalization();
+      const text = harness.progressWindows[0].text;
+      const entries = harness.formatValueCalls.filter(call => call.key.endsWith("preservation-entry"));
+      assert.equal(entries.length, 2, text);
+      assert.match(text, /10, 20, 100, 60/);
+      assert.match(text, locale === "zh-CN" ? /纵向溢出 12\.375 pt/ : /Vertical overflow: 12\.375 pt/);
+      assert.match(text, locale === "zh-CN" ? /横向溢出 2\.25 pt/ : /Horizontal overflow: 2\.25 pt/);
+      assert.match(text, locale === "zh-CN" ? /段落 12/ : /Paragraph 12/);
+      assert.match(text, locale === "zh-CN" ? /第 5 页/ : /Page 5/);
+      assert.ok(!text.includes("SECRET"), text);
+    }
+  }
+  await formulaPendingWordingIsScopedAndLocalized();
+  for (const degraded of [false, true]) {
+    const harness = makeHarness({
+      formatValue(key, args) {
+        if (key.endsWith("preservation-entry")) return Promise.resolve(
+          `MOCK p.${args.page} ${args.location} ${args.reason} ${args.status}`);
+        if (key.endsWith("preservation-region")) return Promise.resolve("MOCK region " + args.coordinates);
+        if (key.endsWith("preservation-paragraph")) return Promise.resolve("MOCK paragraph " + args.paragraph);
+        return Promise.resolve("MOCK " + key.split("preservation-").pop());
+      },
+      runner: { async translate() { return { outputPath: "mock.pdf", warning: degraded ? {
+        degraded: true, failed_paragraphs: 1 } : null,
+        preservationWarnings: [
+          { event: "formula_source_preserved", page: 5, reason: "ambiguous_prose_ownership",
+            status: "source_preserved", paragraph: 3, paragraph_start: "SECRET credential", count: 1 },
+          { event: "figure_text_preserved", page: 10, reason: "unconfirmed_text_band",
+            status: "source_preserved", region: [10, 20, 100, 60], count: 1 },
+          { event: "formula_source_pending", page: 11, reason: "mixed_prose_composition",
+            status: "source_preserved", paragraph_start: "SECRET password", count: 1 },
+          { event: "figure_text_preserved", page: 12, reason: "region_rollback_failed",
+            status: "source_preserved", paragraph_start: "SECRET path", count: 1 },
+          { event: "figure_text_preserved", page: 13, reason: "SECRET reason",
+            status: "source_preserved", paragraph_start: "SECRET account", count: 1 },
+        ] }; } },
+    });
+    harness.items.set(61, { id: 61 });
+    harness.queue.enqueue([61]);
+    await harness.queue.onIdle();
+    await settleLocalization();
+    const text = harness.progressWindows[0].text;
+    assert.ok(text.includes("MOCK p.5") && text.includes("MOCK paragraph 3"), text);
+    assert.ok(!text.includes("SECRET"), text);
+    assert.ok(text.includes("MOCK p.10") && text.includes("10, 20, 100, 60"), text);
+    assert.equal(harness.formatValueCalls.filter(call => call.key.endsWith("preservation-entry")).length, 5);
+    assert.ok(text.includes("MOCK status-layout-preserved") && text.includes("ambiguous-prose-ownership"), text);
+    assert.ok(text.includes("MOCK status-pending-confirmation") && text.includes("region-rollback-failed"), text);
+  }
+  for (const locale of ["zh-CN", "en-US"]) {
+    const resource = fs.readFileSync(path.join(__dirname,
+      `../addon/locale/${locale}/babeldoc-for-zotero.ftl`), "utf8");
+    assert.match(resource, /^babeldoc-for-zotero-preservation-entry = .+\$page.+\$location.+\$reason.+\$status/m);
+  }
   await earlyAboutBlankUnloadDoesNotStopProgressTicking();
   await nativePopupUnloadStopsTimersAndInvalidatesLateLocalization();
   await elapsedFormatComesFromFluent();

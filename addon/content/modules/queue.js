@@ -583,7 +583,155 @@ var ZoteroTranslateFilesQueue = (function () {
     }
   }
 
-  function closeProgressWindow(job, succeeded, aborted, warning, completedTitle, requestCount, logPath) {
+  // 兼容旧报告；每层只接收固定原因、状态和经过验证的数字定位。
+  // 链接报告只接受固定枚举和有限数字；每条代表一个链接，最多 20 条。
+  function sanitizeLinkWarning(value) {
+    if (!value || typeof value !== "object") return null;
+    var linkReasons = new Set([
+      "empty_uri", "external_file_link", "launch_link", "unsupported",
+      "named_destination_unresolved", "target_page_unavailable", "missing_destination",
+      "invalid_destination", "output_page_missing", "anchor_not_found",
+      "anchor_not_found_region", "anchor_ambiguous", "page_geometry_changed",
+      "graphics_outside_page", "graphics_not_preserved", "target_page_missing",
+      "target_anchor_ambiguous", "target_anchor_not_found", "target_missing", "restore_error",
+    ]);
+    var count = function (number) {
+      return Number.isSafeInteger(number) && number >= 0 && number <= 1000000000 ? number : 0;
+    };
+    var safe = { source: count(value.source), unresolved: count(value.unresolved),
+      unsupported: count(value.unsupported), records: [] };
+    if (["restore_error", "mapping_error"].includes(value.error)) safe.error = value.error;
+    if (!safe.unresolved && !safe.unsupported && !safe.error) return null;
+    var used = { unresolved: 0, unsupported: 0 };
+    for (var item of (Array.isArray(value.records) ? value.records.slice(0, 20) : [])) {
+      if (!item || !["unresolved", "unsupported"].includes(item.kind) || used[item.kind] >= safe[item.kind]) continue;
+      var record = { kind: item.kind, reason: linkReasons.has(item.reason) ? item.reason : "unclassified", count: 1 };
+      if (Number.isSafeInteger(item.page) && item.page > 0) record.page = item.page;
+      if (Array.isArray(item.region) && item.region.length === 4
+          && item.region.every(function (number) { return Number.isFinite(number) && Math.abs(number) <= 1000000; })
+          && item.region[0] < item.region[2] && item.region[1] < item.region[3]) {
+        record.region = item.region.map(function (number) { return Math.round(number * 1000) / 1000; });
+      }
+      safe.records.push(record);
+      used[item.kind]++;
+    }
+    safe.omitted = safe.unresolved + safe.unsupported - safe.records.length;
+    return safe;
+  }
+
+  function sanitizePreservationWarnings(values) {
+    var reasons = new Set([
+      "ambiguous_prose_ownership", "page_background_boundary", "overlapping_graphic_boundaries",
+      "unconfirmed_text_band", "unsupported_label_glyphs", "label_insertion_failed",
+      "unsupported_row_glyphs", "ambiguous_row_correspondence", "row_measurement_failed",
+      "row_target_outside_figure", "redaction_failed", "row_insertion_failed",
+      "unconfirmed_graphic_ownership", "overlapping_row_targets", "redaction_intersects_non_target",
+      "row_target_occupied", "redaction_intersects_annotation", "label_target_occupied",
+      "label_target_outside_figure", "region_snapshot_failed", "region_rollback_failed",
+      "region_write_failed_rolled_back", "mixed_prose_composition", "explicit_formula_ownership",
+      "unsupported_prose_character", "unsupported_prose_style", "insufficient_prose_anchors",
+      "missing_page_geometry", "insufficient_column_space",
+    ]);
+    var events = new Set(["figure_text_preserved", "formula_source_preserved", "formula_source_pending",
+      "body_layout_overflow"]);
+    var seenOverflows = new Set();
+    return (Array.isArray(values) ? values : []).filter(function (item) {
+      if (!item || !events.has(item.event) || !Number.isSafeInteger(item.page) || item.page <= 0) return false;
+      if (item.event === "body_layout_overflow") {
+        if (item.reason !== "insufficient_column_space"
+            || !Number.isSafeInteger(item.paragraph) || item.paragraph <= 0
+            || !Array.isArray(item.region) || item.region.length !== 4 || !item.region.every(Number.isFinite)
+            || item.region[0] >= item.region[2] || item.region[1] >= item.region[3]
+            || !Number.isFinite(item.overflow_pt) || item.overflow_pt <= 0
+            || !["horizontal", "vertical"].includes(item.axis)) return false;
+        var key = item.page + ":" + item.paragraph;
+        if (seenOverflows.has(key)) return false;
+        seenOverflows.add(key);
+      }
+      return true;
+    }).map(function (item) {
+      var reason = reasons.has(item.reason) ? item.reason : "unclassified";
+      var status = "pending_confirmation";
+      if (item.event === "figure_text_preserved" && ![
+        "unclassified", "region_rollback_failed", "label_insertion_failed", "redaction_failed", "row_insertion_failed",
+      ].includes(reason)) status = "layout_preserved";
+      if (item.event === "formula_source_preserved" && [
+        "unsupported_prose_character", "unsupported_prose_style",
+      ].includes(reason)) status = "source_preserved";
+      var safe = { event: item.event, page: item.page, count: 1, reason: reason, status: status };
+      if (Number.isSafeInteger(item.paragraph) && item.paragraph > 0) safe.paragraph = item.paragraph;
+      if (Array.isArray(item.region) && item.region.length === 4 && item.region.every(Number.isFinite)
+          && item.region[0] < item.region[2] && item.region[1] < item.region[3]) safe.region = item.region.slice();
+      if (item.event === "body_layout_overflow") {
+        safe.overflow_pt = item.overflow_pt;
+        safe.axis = item.axis;
+      }
+      return safe;
+    });
+  }
+
+  async function formatPreservationWarnings(warnings) {
+    var lines = await Promise.all(sanitizePreservationWarnings(warnings).map(async function (item) {
+      var location = "";
+      if (item.paragraph) {
+        location = (await formatFluentValue("babeldoc-for-zotero-preservation-paragraph", {
+          paragraph: String(item.paragraph),
+        })) || String(item.paragraph);
+      }
+      if (Array.isArray(item.region) && item.region.length === 4 && item.region.every(Number.isFinite)) {
+        var coordinates = item.region.join(", ");
+        var regionLocation = (await formatFluentValue("babeldoc-for-zotero-preservation-region", {
+          coordinates: coordinates,
+        })) || coordinates;
+        location = [location, regionLocation].filter(Boolean).join(" · ");
+      }
+      var reasonCode = String(item.reason || "unclassified").replace(/_/g, "-");
+      var reason = (await formatFluentValue("babeldoc-for-zotero-preservation-" + reasonCode)) || reasonCode;
+      if (item.event === "body_layout_overflow") {
+        var overflowText = (await formatFluentValue("babeldoc-for-zotero-preservation-overflow-" + item.axis, {
+          points: String(item.overflow_pt),
+        })) || (item.axis + ": " + item.overflow_pt + " pt");
+        reason += " · " + overflowText;
+      }
+      var statusCode = item.event === "formula_source_pending" ? "layout-pending-confirmation" : item.status.replace(/_/g, "-");
+      var status = (await formatFluentValue("babeldoc-for-zotero-preservation-status-" + statusCode)) || item.status;
+      var text = await formatFluentValue("babeldoc-for-zotero-preservation-entry", {
+        page: String(item.page), location: location, reason: reason, status: status,
+      });
+      return text || [item.page, location, reason, status].join(" · ");
+    }));
+    return lines.join("\n");
+  }
+
+  async function formatLinkWarning(value) {
+    var report = sanitizeLinkWarning(value);
+    if (!report) return "";
+    var summary = formatFluentValue("babeldoc-for-zotero-link-warning-summary", {
+      source: String(report.source), unresolved: String(report.unresolved), unsupported: String(report.unsupported),
+    });
+    var entries = report.records.map(async function (item) {
+      var parts = await Promise.all([
+        formatFluentValue("babeldoc-for-zotero-link-warning-" + (item.page ? "page" : "page-unknown"), {
+          page: String(item.page || ""),
+        }),
+        formatFluentValue("babeldoc-for-zotero-link-warning-" + (item.region ? "region" : "region-unknown"), {
+          coordinates: item.region ? item.region.join(", ") : "",
+        }),
+        formatFluentValue("babeldoc-for-zotero-link-warning-" + item.reason.replace(/_/g, "-")),
+      ]);
+      return formatFluentValue("babeldoc-for-zotero-link-warning-entry", {
+        page: parts[0], location: parts[1], reason: parts[2], count: String(item.count),
+      });
+    });
+    var lines = await Promise.all([summary,
+      report.error ? formatFluentValue("babeldoc-for-zotero-link-warning-" + report.error.replace(/_/g, "-")) : "",
+      ...entries,
+      report.omitted ? formatFluentValue("babeldoc-for-zotero-link-warning-omitted", { count: String(report.omitted) }) : "",
+    ]);
+    return lines.filter(Boolean).join("\n");
+  }
+
+  function closeProgressWindow(job, succeeded, aborted, warning, completedTitle, requestCount, logPath, preservationWarnings, linkWarning) {
     if (!currentProgress || currentProgress.job !== job) return;
     var entry = currentProgress;
     stopProgressTimer(entry);
@@ -610,6 +758,8 @@ var ZoteroTranslateFilesQueue = (function () {
         var tableWarningText = "";
         var degradedWarningText = "";
         var logPathText = "";
+        var preservationText = "";
+        var linkWarningText = "";
         var applyCompletionText = function () {
           if (!entry.window || entry.window.closed || !entry.itemProgress) return;
           try {
@@ -617,12 +767,26 @@ var ZoteroTranslateFilesQueue = (function () {
               completionText + tableWarningText
                 + (degradedWarningText ? "\n" + degradedWarningText : "")
                 + (logPathText ? "\n" + logPathText : "")
+                + (preservationText ? "\n" + preservationText : "")
+                + (linkWarningText ? "\n" + linkWarningText : "")
             );
           } catch (error) {
             // 完成提示刷新失败不得影响导入与队列清理。
           }
         };
         entry.itemProgress.setText(completionText);
+        if (linkWarning) {
+          formatLinkWarning(linkWarning).then(function (text) {
+            linkWarningText = text;
+            applyCompletionText();
+          });
+        }
+        if (Array.isArray(preservationWarnings) && preservationWarnings.length) {
+          formatPreservationWarnings(preservationWarnings).then(function (text) {
+            preservationText = text;
+            applyCompletionText();
+          });
+        }
         if (warning && warning.messageID) {
           formatFluentValue(warning.messageID).then(function (text) {
             if (text.trim() && text !== warning.messageID) {
@@ -778,6 +942,8 @@ var ZoteroTranslateFilesQueue = (function () {
         completedTitle,
         translationRequestCount,
         translationLogPath || job.logPath,
+        translationResult && translationResult.preservationWarnings,
+        translationResult && translationResult.linkWarning,
       );
     }
   }
