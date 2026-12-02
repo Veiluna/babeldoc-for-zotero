@@ -1508,13 +1508,12 @@ def test_references_margins_and_body_font_scale_policy() -> None:
     assert not runner._paragraph_is_marginal_or_stamp(regular_body, page)
 
     common, final_scales, overflow_count = runner.body_font_scale_plan([0.94, 0.9, 0.87])
-    assert common == 0.87 and final_scales == [0.87, 0.87, 0.87]
-    assert overflow_count == 0
+    assert common == 1.0 and final_scales == [1.0, 1.0, 1.0]
+    assert overflow_count == 3
     common, final_scales, overflow_count = runner.body_font_scale_plan([0.92, 0.65, 0.84])
-    # Only individually overflowing paragraphs (raw optimum below the 0.8 floor)
-    # are exempt; all other paragraphs use the class's common floor scale.
-    assert common == 0.8 and final_scales == [0.8, 0.65, 0.8]
-    assert overflow_count == 1
+    # 正文保持原字号；放不下的段落交给后续同栏空间规划。
+    assert common == 1.0 and final_scales == [1.0, 1.0, 1.0]
+    assert overflow_count == 3
 
     inline_formula = SimpleNamespace(
         layout_label="text",

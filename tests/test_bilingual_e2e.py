@@ -18,7 +18,7 @@ import pymupdf
 
 sys.path.insert(0, str(Path(__file__).parent))
 from mock_openai_server import MockOpenAIServer  # noqa: E402
-from test_links_e2e import LinkHandler, write_fixture  # noqa: E402
+from test_links_e2e import LinkHandler, _prepare_test_profile, write_fixture  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "addon/content/python/ztf_babeldoc_runner.py"
@@ -26,6 +26,7 @@ ARTIFACTS = ROOT / "build/bilingual"
 
 
 def run_translation(source: Path):
+    profile, cache = _prepare_test_profile(ARTIFACTS)
     server = MockOpenAIServer(("127.0.0.1", 0), LinkHandler)
     server.inputs = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -35,19 +36,18 @@ def run_translation(source: Path):
         if not key.startswith("ZTF_") and "API_KEY" not in key.upper()
     }
     environment.update({
+        "USERPROFILE": str(profile.resolve()),
+        "TIKTOKEN_CACHE_DIR": str(cache / "tiktoken"),
         "ZTF_OPENAI_API_KEY": "mock-test-key",
         "ZTF_JOB_LOG_PATH": str(ARTIFACTS / "job.jsonl"),
+        "ZTF_TIMING": "1",
         "PYTHONIOENCODING": "utf-8",
     })
     deployed = ARTIFACTS / "deployed"
-    deployed.mkdir(exist_ok=True)
-    shutil.copyfile(RUNNER, deployed / RUNNER.name)
-    for helper in (
-        "ztf_inline_formulas.py", "ztf_style_guards.py",
-        "ztf_links.py",
-        "ztf_figure_background.py", "ztf_split_types.py",
-    ):
-        shutil.copyfile(ROOT / "addon/content/python" / helper, deployed / helper)
+    shutil.copytree(
+        RUNNER.parent, deployed, dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     command = [
         sys.executable, str(deployed / RUNNER.name),
         "--files", str(source),

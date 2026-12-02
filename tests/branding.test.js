@@ -90,12 +90,21 @@ for (const relativePath of [
 
 assert.match(read("addon/content/preferences.js"), /return "BabelDOC for Zotero"/);
 assert.match(read("addon/content/modules/queue.js"), /progress\.changeHeadline\("BabelDOC for Zotero"\)/);
-assert.equal(manifest.version, "0.8.0");
+assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 assert.match(read("addon/bootstrap.js"), /content\/modules\/installer\.js/);
 assert.match(read("addon/content/preferences.xhtml"), /babeldoc-for-zotero\.downloadSource/);
 assert.match(read("addon/content/preferences.xhtml"), /babeldoc-for-zotero-pref-section-environment/);
 
 const readme = read("README.md");
+const readmeVersion = /^当前版本：\*\*(\d+\.\d+\.\d+)\*\*/m.exec(readme);
+assert.ok(readmeVersion, "README must declare the current version");
+assert.equal(readmeVersion[1], manifest.version, "README must match the packaged version");
+const release = JSON.parse(read("updates.json")).addons[manifest.applications.zotero.id].updates[0];
+assert.equal(release.version, manifest.version, "updates.json must match the packaged version");
+assert.equal(
+  release.update_link,
+  `https://github.com/Veiluna/babeldoc-for-zotero/releases/download/v${manifest.version}/babeldoc-for-zotero-${manifest.version}.xpi`,
+);
 assert.match(readme, /^# BabelDOC for Zotero$/m);
 assert.match(readme, /设置会自动迁移；旧版 Translate Files for Zotero 需手动卸载/);
 assert.match(readme, /build\\babeldoc-for-zotero-<版本>\.xpi/);

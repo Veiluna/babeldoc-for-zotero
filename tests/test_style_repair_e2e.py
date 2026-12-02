@@ -223,15 +223,10 @@ class StyleRepairIntegrationTest(unittest.TestCase):
         write_fixture(cls.source)
         deployed = ARTIFACTS / "deployed"
         deployed.mkdir(exist_ok=True)
-        shutil.copyfile(RUNNER, deployed / RUNNER.name)
-        for helper in (
-            "ztf_inline_formulas.py", "ztf_style_guards.py",
-            "ztf_links.py",
-            "ztf_figure_background.py", "ztf_split_types.py",
-        ):
-            source = ROOT / "addon/content/python" / helper
-            if source.is_file():
-                shutil.copyfile(source, deployed / helper)
+        shutil.copytree(
+            RUNNER.parent, deployed, dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
 
     def run_job(self, *, citation_repair_broken: bool = False, formula_repair_broken: bool = False):
         server = MockOpenAIServer(("127.0.0.1", 0), StyleRepairHandler)

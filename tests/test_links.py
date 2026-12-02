@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pymupdf
 
@@ -355,6 +356,15 @@ class LinkDestinationTest(unittest.TestCase):
 
 
 class TargetPointSearchTest(unittest.TestCase):
+    def test_destination_normalization_keeps_mathematical_caption_glyphs(self):
+        chars = [(char, pymupdf.Rect(i * 10, 20, i * 10 + 10, 32))
+                 for i, char in enumerate("Fig. 11. different 𝑤 values")]
+        with patch.object(links, "_text_chars", return_value=chars):
+            matches = links._target_text_candidates(None, "Fig. 11. different w values",
+                                                     pymupdf.Rect(0, 0, 500, 100))
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["rect"], pymupdf.Rect(0, 20, len(chars) * 10, 32))
+
     def test_section_number_prefers_heading_near_approximate_point(self) -> None:
         doc = pymupdf.open()
         try:
@@ -443,6 +453,261 @@ class CompoundAnchorAndClusterTest(unittest.TestCase):
                 self.assertEqual(page.get_textbox(rect).strip(), str(number))
         finally:
             doc.close()
+
+
+def _write_moved_reference_fixture(directory: Path, *, ambiguous=False, blank_destination=False,
+                                   wrong_destination=False, wrong_author=False, conflicting_identity=False):
+    source = directory / "source.pdf"
+    output = directory / "output.pdf"
+    doc = pymupdf.open()
+    try:
+        doc.new_page(width=500, height=700)
+        doc.new_page(width=500, height=700)
+        page = doc[0]
+        citation_text = ("We follow Rivera et al., 2018 or Rivera et al., 2019."
+                         if conflicting_identity else "We follow Rivera et al., 2018 for the method.")
+        page.insert_text((50, 120), citation_text, fontsize=10)
+        page.insert_text((50, 250), "The first method uses Fig. 4 for analysis.", fontsize=10)
+        page.insert_text((50, 420), "The second method is shown in Fig. 4 below.", fontsize=10)
+        page.insert_text((50, 520), "Dataset [99] and code [42] stay visible.", fontsize=10)
+        doc[1].insert_text((50, 70), "An unrelated 2018 result precedes the references.", fontsize=10)
+        doc[1].insert_text((260, 400), "Rivera, A., 2018. The unique target article.", fontsize=10)
+        doc[1].insert_text((50, 570), "Fig. 4. The target figure caption.", fontsize=10)
+        target = doc.page_xref(1)
+        reference_y = 637 if wrong_destination else 50 if blank_destination else 315
+        reference_x = 45 if wrong_destination else 255
+        doc.xref_set_key(doc.pdf_catalog(), "Dests", f"<< /cite.rivera [{target} 0 R /XYZ {reference_x} {reference_y} 0] /fig.four [{target} 0 R /XYZ 45 140 0] >>")
+        page = doc[0]
+        for token in ("Rivera et al.", "2018"):
+            page.insert_link({"kind": pymupdf.LINK_NAMED, "from": page.search_for(token)[0], "nameddest": "cite.rivera"})
+        for token in ("Fig.", "4"):
+            for rect in page.search_for(token, clip=pymupdf.Rect(0, 200, 500, 460)):
+                page.insert_link({"kind": pymupdf.LINK_NAMED, "from": rect, "nameddest": "fig.four"})
+        page.insert_link({"kind": pymupdf.LINK_NAMED, "from": page.search_for("[99]")[0], "nameddest": "missing.target"})
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": page.search_for("[42]")[0], "uri": "https://example.org/code"})
+        page.insert_link({"kind": pymupdf.LINK_LAUNCH, "from": pymupdf.Rect(10, 600, 25, 615),
+                          "file": "local.pdf"})
+        doc.save(source)
+    finally:
+        doc.close()
+    doc = pymupdf.open()
+    try:
+        doc.new_page(width=500, height=700)
+        doc.new_page(width=500, height=700)
+        page = doc[0]
+        page.insert_text((95, 155), "We now follow Rivera et al., 2018 for the method.", fontsize=10)
+        page.insert_text((95, 275), "The first method uses Fig. 4 for analysis.", fontsize=10)
+        page.insert_text((165, 435), "图4展示第二种方法，文本仍可定位。", fontname="china-s", fontsize=10)
+        page.insert_text((95, 535), "Dataset [99] and code [42] stay visible.", fontsize=10)
+        doc[1].insert_text((50, 70), "An unrelated 2018 result precedes the references.", fontsize=10)
+        if ambiguous:
+            for y in (220, 500):
+                doc[1].insert_text((70, y), "Rivera, A., 2018. The unique target article.", fontsize=10)
+        elif not blank_destination:
+            name = "Other" if wrong_author else "Rivera"
+            doc[1].insert_text((260, 400), f"{name}, A., 2018. The unique target article.", fontsize=10)
+        doc[1].insert_text((50, 570), "Fig. 4. The target figure caption.", fontsize=10)
+        with pymupdf.open(source) as original:
+            stale = original[0].search_for("Rivera et al.")[0]
+        page = doc[0]
+        page.insert_link({"kind": pymupdf.LINK_GOTO, "from": stale, "page": 1, "to": pymupdf.Point(255, 385)})
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(10, 10, 35, 25), "uri": "https://example.org/independent"})
+        page.add_text_annot((20, 30), "Independent annotation")
+        doc.save(output)
+    finally:
+        doc.close()
+    return source, output
+
+
+class NamedReferenceRestorationTest(unittest.TestCase):
+    def run_fixture(self, directory, **options):
+        source, output = _write_moved_reference_fixture(directory, **options)
+        paragraphs = [
+            {"id": 1, "source_page": 0, "output_page": 0,
+             "source_box": [40, 230, 430, 260], "output_text_bbox": [90, 260, 460, 290]},
+            {"id": 2, "source_page": 0, "output_page": 0,
+             "source_box": [40, 400, 430, 440], "output_text_bbox": [160, 420, 460, 450]},
+        ]
+        stats = links.restore_links(str(source), str(output), paragraphs, str(directory / "links.json"))
+        return source, output, stats
+
+    def test_named_author_and_year_share_the_known_reference_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, output, stats = self.run_fixture(Path(tmp))
+            citations = [r for r in stats["records"] if r["destination"].get("nameddest") == "cite.rivera"]
+            self.assertEqual(len(citations), 2)
+            self.assertTrue(all(r["status"] == "restored" for r in citations), citations)
+            self.assertEqual(citations[0]["output"]["target_to"], citations[1]["output"]["target_to"])
+            with pymupdf.open(output) as doc:
+                for r in citations:
+                    point = pymupdf.Point(r["output"]["target_to"])
+                    self.assertLess(abs(point.y - 385), 20, r)
+                    self.assertGreater(point.x, 230, r)
+
+    def test_both_figure_occurrences_cover_final_text_and_share_caption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, output, stats = self.run_fixture(Path(tmp))
+            figures = [r for r in stats["records"] if r["destination"].get("nameddest") == "fig.four"]
+            self.assertEqual(len(figures), 4)
+            self.assertTrue(all(r["status"] == "restored" for r in figures), figures)
+            with pymupdf.open(output) as doc:
+                positions = doc[0].search_for("Fig. 4") + doc[0].search_for("图4")
+                self.assertEqual(len(positions), 2)
+                for position in positions:
+                    hotspots = [pymupdf.Rect(r["output"]["from"]) for r in figures]
+                    self.assertTrue(any((hotspot & position).get_area() > 0 for hotspot in hotspots), position)
+                    chars = links._text_chars(doc[0], position + (-1, -1, 1, 1))
+                    for value, rect in chars:
+                        if value in ("F", "图", "4"):
+                            center = (rect.tl + rect.br) / 2
+                            self.assertEqual(sum(h.contains(center) for h in hotspots), 1,
+                                             (value, center, hotspots))
+                self.assertEqual(len({tuple(h["output"]["from"]) for h in figures}), 4)
+                self.assertEqual(len({tuple(r["output"]["target_to"]) for r in figures}), 1)
+                self.assertTrue(all(abs(r["output"]["target_to"][1] - 560) < 20 for r in figures))
+
+    def test_rebuild_removes_stale_rectangles_keeps_uri_and_missing_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output, stats = self.run_fixture(Path(tmp))
+            with pymupdf.open(source) as original, pymupdf.open(output) as doc:
+                old = original[0].search_for("Rivera et al.")[0]
+                self.assertFalse(any((link["from"] & old).get_area() > 0 for link in doc[0].get_links()))
+                self.assertEqual(sorted(link["uri"] for link in doc[0].get_links() if link["kind"] == pymupdf.LINK_URI), ["https://example.org/code", "https://example.org/independent"])
+                self.assertEqual(len(list(doc[0].annots())), 1)
+                self.assertIn("[99]", doc[0].get_text())
+            bad = [r for r in stats["records"] if r["destination"].get("nameddest") == "missing.target"]
+            self.assertEqual(bad[0]["status"], "unresolved")
+            self.assertEqual(bad[0]["reason"], "named_destination_unresolved")
+            missing = stats["unresolved_records"][0]
+            self.assertEqual(missing["region"], bad[0]["source_from_unrotated"])
+            self.assertEqual(stats["unsupported_records"][0]["region"], [10, 600, 25, 615])
+            # 相同映射重跑只能替换本插件的热点，不能重复累加或误删其它注释。
+            links.restore_links(str(source), str(output), stats["_paragraphs"], str(Path(tmp) / "links.json"))
+            with pymupdf.open(output) as doc:
+                self.assertEqual(len(doc[0].get_links()), stats["restored"] + 1)
+                self.assertEqual(len(list(doc[0].annots())), 1)
+
+    def test_ambiguous_reference_is_reported_without_fabricating_target(self):
+        cases = (({"ambiguous": True}, "target_anchor_ambiguous"),
+                 ({"blank_destination": True}, "target_anchor_not_found"))
+        for options, reason in cases:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as tmp:
+                _, output, stats = self.run_fixture(Path(tmp), **options)
+                citations = [r for r in stats["records"] if r["destination"].get("nameddest") == "cite.rivera"]
+                self.assertTrue(all(r["status"] == "unresolved" for r in citations), citations)
+                self.assertTrue(all(r["reason"] == reason for r in citations), citations)
+                with pymupdf.open(output) as doc:
+                    self.assertIn("Rivera et al., 2018", doc[0].get_text())
+
+    def test_author_and_year_correct_a_destination_on_an_unrelated_same_year(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, stats = self.run_fixture(Path(tmp), wrong_destination=True)
+            citations = [r for r in stats["records"] if r["destination"].get("nameddest") == "cite.rivera"]
+            self.assertEqual(len(citations), 2)
+            for record in citations:
+                self.assertEqual(record["status"], "restored", record)
+                self.assertGreater(record["output"]["target_to"][0], 230)
+                self.assertLess(abs(record["output"]["target_to"][1] - 389), 10)
+            self.assertEqual(citations[0]["output"]["target_to"], citations[1]["output"]["target_to"])
+
+    def test_same_year_without_matching_author_stays_unresolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, stats = self.run_fixture(Path(tmp), wrong_destination=True, wrong_author=True)
+            citations = [r for r in stats["records"] if r["destination"].get("nameddest") == "cite.rivera"]
+            self.assertTrue(all(r["status"] == "unresolved" for r in citations), citations)
+
+    def test_conflicting_source_identities_stay_unresolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, stats = self.run_fixture(Path(tmp), conflicting_identity=True)
+            citations = [r for r in stats["records"] if r["destination"].get("nameddest") == "cite.rivera"]
+            self.assertTrue(all(r["status"] == "unresolved" for r in citations), citations)
+            self.assertTrue(all(r["reason"] == "target_anchor_ambiguous" for r in citations), citations)
+
+    def test_wrapped_citations_keep_the_local_first_author_and_year(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "source.pdf", Path(tmp) / "output.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page(width=500, height=700)
+                doc.new_page(width=500, height=700)
+                page = doc[0]
+                for y, text in [(100, "See Lane and\nStone, 2014)."),
+                                (160, "Earlier Lane and Stone, 2014."),
+                                (220, "See Kim and Gray, 2024, then Kim\net al., 2022)."),
+                                (280, "Another Kim et al., 2022.")]:
+                    page.insert_text((50, y), text, fontsize=10)
+                for y, text in [(100, "Lane, A., Stone, B., 2014. First."),
+                                (220, "Kim, G., Gray, B., 2024. Second."),
+                                (340, "Kim, G., 2022. Third.")]:
+                    doc[1].insert_text((50, y), text, fontsize=10)
+                for token, index, y in [("Lane and", 0, 90), ("Stone", 0, 90), ("2014", 0, 90),
+                                        ("Lane and Stone", -1, 90), ("2014", 1, 90),
+                                        ("Kim and Gray", 0, 210), ("2024", 0, 210),
+                                        ("Kim", 1, 330), ("et al.", 0, 330), ("2022", 0, 330),
+                                        ("Kim et al.", -1, 330), ("2022", 1, 330)]:
+                    box = page.search_for(token)[index] + (0, 4, 0, -3)
+                    page.insert_link({"kind": pymupdf.LINK_GOTO, "from": box,
+                                      "page": 1, "to": pymupdf.Point(50, y)})
+                doc.save(source)
+                doc.save(output)
+            paragraphs = [{"id": y, "source_page": 0, "output_page": 0,
+                           "source_box": [35, y-12, 400, y+20],
+                           "output_text_bbox": [35, y-12, 400, y+20]}
+                          for y in (100, 160, 220, 280)]
+            stats = links.restore_links(str(source), str(output), paragraphs)
+            for anchor, y in [("Lane and", 90), ("Stone", 90), ("Kim et al.", 330)]:
+                rows = [r for r in stats["records"] if r["source_text"] == anchor]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["status"], "restored", rows[0]["reason"])
+                self.assertEqual(rows[0]["output"]["target_to"], [50, y])
+
+    def test_translated_author_hotspot_ends_before_its_verified_year(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = _write_moved_reference_fixture(Path(tmp))
+            with pymupdf.open(output) as doc:
+                page = doc[0]
+                page.add_redact_annot(page.search_for("Rivera et al., 2018")[0])
+                page.apply_redactions(images=0, graphics=0)
+                page.insert_text((100, 175), "Rivera等，2018", fontname="china-s", fontsize=10)
+                doc.saveIncr()
+            links.restore_links(str(source), str(output), [])
+            with pymupdf.open(output) as doc:
+                page = doc[0]
+                rectangles = [link["from"] for link in page.get_links()
+                              if link.get("page") == 1 and abs(link["to"].y - 385) < 1]
+                centers = [(box.tl + box.br) / 2 for token in ("Rivera", "等", "2018")
+                           for box in [page.search_for(token)[0]]]
+                hits = [[i for i, box in enumerate(rectangles) if box.contains(center)]
+                        for center in centers]
+                self.assertEqual([len(h) for h in hits], [1, 1, 1])
+                self.assertEqual(hits[0], hits[1])
+                self.assertNotEqual(hits[0], hits[2])
+
+    def test_unchanged_unselected_caption_with_split_text_spans_keeps_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source, output = directory / "source.pdf", directory / "output.pdf"
+            doc = pymupdf.open()
+            try:
+                doc.new_page(width=500, height=700)
+                doc.new_page(width=500, height=700)
+                doc[0].insert_text((50, 100), "See Fig. 11 for details.", fontsize=10)
+                # 图注同一行被分成两个跨度，目标点位于第二段上方。
+                doc[1].insert_text((45, 570), "Fig. 11.", fontsize=10)
+                doc[1].insert_text((85, 570), "WUSU caption stays on its original page.", fontsize=10)
+                target = doc.page_xref(1)
+                doc.xref_set_key(doc.pdf_catalog(), "Dests", f"<< /fig.eleven [{target} 0 R /XYZ 45 140 0] >>")
+                doc[0].insert_link({"kind": pymupdf.LINK_NAMED, "from": doc[0].search_for("11")[0], "nameddest": "fig.eleven"})
+                doc.save(source)
+                doc.save(output)
+            finally:
+                doc.close()
+            stats = links.restore_links(str(source), str(output), [], str(directory / "links.json"))
+            self.assertEqual(stats["restored"], 1, stats["records"])
+            with pymupdf.open(output) as doc:
+                actual = doc[0].get_links()
+                self.assertEqual(len(actual), 1)
+                self.assertEqual(actual[0]["page"], 1)
+                self.assertLess(abs(actual[0]["to"].y - 560), 1)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,9 @@ _ROMAN_RE = re.compile(r"(?<![\w.])([IVXLCDM]{1,7})(?![\w])")
 _ORCID_RE = re.compile(r"^https?://orcid\.org/", re.I)
 _MEANINGFUL_TEXT_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F]")
 _SENTENCE_PUNCTUATION = ".,;:)]}、，。；：）】》"
+_AUTHOR_YEAR_RE = re.compile(
+    r"\b([A-Z][A-Za-zÀ-ž'’-]+)(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-zÀ-ž'’-]+)"
+    r"\s*,?\s*\(?|\s*[,（(]\s*)((?:19|20)\d{2}[a-z]?)\b")
 
 
 class _PageCache:
@@ -295,6 +298,9 @@ def _anchor_from_text(under: str, line: str) -> dict[str, Any]:
     labelled = _LABELLED_NUMBER_RE.search(line)
     if labelled:
         token = labelled.group(2)
+        if re.fullmatch(r"(?:Fig(?:ure)?|Tab(?:le)?|Eq(?:uation)?|Sec(?:tion)?)\.?", under, re.I):
+            return {"type": "label", "text": under, "number": token,
+                    "label": _label_from_line(line)}
         number = _NUMBER_RE.search(under)
         if number and _is_citation_number(number.group(1)):
             token = number.group(1)
@@ -590,6 +596,24 @@ def _anchor_match_candidates(page: Any, anchor: dict[str, Any],
     if not token:
         return []
     chars = _text_chars(page, region)
+    if anchor.get("type") == "label":
+        labels = {"figure": r"Fig(?:ure)?\.?|图", "table": r"Tab(?:le)?\.?|表",
+                  "equation": r"Eq(?:uation)?\.?|公式|式", "section": r"Sec(?:tion)?\.?|节"}
+        label = labels.get(anchor.get("label"))
+        if not label:
+            return []
+        # 只返回标签自身的字符框；相邻数字由独立的源链接负责。
+        pattern = re.compile(r"(?P<label>" + label + r")\s*" +
+                             _token_pattern(str(anchor.get("number") or "")).pattern, re.I)
+        text = "".join(value for value, _ in chars)
+        matches = []
+        for match in pattern.finditer(text):
+            boxes = [chars[i][1] for i in range(*match.span("label"))]
+            rect = pymupdf.Rect(boxes[0])
+            for box in boxes[1:]:
+                rect |= box
+            matches.append({"rect": rect, "start": match.start(), "end": match.end("label")})
+        return _reading_order(matches)
     matches = _match_rects(chars, _token_pattern(token))
     if not matches and anchor.get("type") == "text":
         words = token.split()
@@ -791,22 +815,26 @@ def _target_anchor_text(source_doc: Any, destination: dict[str, Any]) -> dict[st
         page = source_doc[int(destination["page"])]
     except (KeyError, TypeError, IndexError):
         return None
-    page_rect = _page_text_rect(page)
-    band = pymupdf.Rect(
-        max(0.0, float(point[0]) - 6),
-        max(0.0, float(point[1]) - 6),
-        min(page_rect.x1, float(point[0]) + 220),
-        min(page_rect.y1, float(point[1]) + 24),
-    )
-    try:
-        under = _page_extract(page, 'get_textbox', band)
-    except Exception:
+    # 目的地身份取目标点相邻的完整文本行，不把参考文献中的第一个
+    # 年份/数字当成锚。源坐标已经过 resolve_link 转换，不能再次翻转。
+    x, y = map(float, point)
+    lines = []
+    for block in _page_extract(page, 'get_text', 'dict', _page_text_rect(page)).get("blocks", []):
+        for line in block.get("lines", []):
+            rect = _as_rect(line["bbox"])
+            text = _normalized_text("".join(span.get("text", "") for span in line.get("spans", [])))
+            if text and rect.y1 >= y - 8 and rect.y0 <= y + 24 and x - 8 <= rect.x0 <= x + 220:
+                lines.append((abs(rect.y0 - y), abs(rect.x0 - x), text, rect))
+    if not lines:
         return None
-    line = _line_context(page, band)
-    anchor = _anchor_from_text(under, line)
-    if anchor.get("type") == "graphics":
-        return None
-    return anchor
+    _, _, text, rect = min(lines, key=lambda item: item[:2])
+    # dict 的整行框与 rawdict 字形框可能采用不同字体度量；两侧用同一
+    # 字形范围比较，避免未移动的条目因版本差异被误判为重新排版。
+    glyph_matches = _target_text_candidates(page, text, rect + (-1, -1, 1, 1))
+    if len(glyph_matches) == 1:
+        rect = glyph_matches[0]["rect"]
+    return {"type": "text", "text": text, "number": "", "label": "",
+            "source_bbox": _rect_list(rect)}
 
 
 def _target_anchor_point(output_page: Any, target_paragraph: dict[str, Any] | None,
@@ -844,7 +872,9 @@ def _target_anchor_point(output_page: Any, target_paragraph: dict[str, Any] | No
     if expected is not None:
         nearest = min(candidates, key=lambda item: _distance(expected, item["rect"]))
         return [nearest["rect"].x0, nearest["rect"].y0]
-    return [candidates[0]["rect"].x0, candidates[0]["rect"].y0]
+    if len(candidates) == 1:
+        return [candidates[0]["rect"].x0, candidates[0]["rect"].y0]
+    return None
 
 
 def _target_text_candidates(output_page: Any, text: str,
@@ -852,16 +882,53 @@ def _target_text_candidates(output_page: Any, text: str,
     token = str(text or "").strip()
     if not token:
         return []
-    chars = _text_chars(output_page, region)
+    # 源见证经过 NFKC（例如数学斜体 𝑤 -> w）；候选字形也须同样归一化。
+    # 展开后的字符仍携带原字形框，不能用归一化后的下标索引原数组。
+    chars = [(normalized, rect) for value, rect in _text_chars(output_page, region)
+             for normalized in unicodedata.normalize("NFKC", value)]
     if not chars:
         return []
     return _reading_order(_match_rects(chars, _token_pattern(token), limit=limit))
 
 
+def _reference_candidates(page: Any, identity: tuple[str, str]) -> list[pymupdf.Rect]:
+    """同时核对作者与紧邻年份，返回参考文献首作者的字符框。"""
+    author, year = identity
+    chars = _text_chars(page, _page_text_rect(page))
+    text = "".join(value for value, _ in chars)
+    author_pattern = re.compile(re.escape(author) + r"(?=\s*,)", re.I)
+    starts = []
+    for block in _page_extract(page, 'get_text', 'dict', _page_text_rect(page)).get("blocks", []):
+        for line in block.get("lines", []):
+            line_text = _normalized_text("".join(s.get("text", "") for s in line.get("spans", [])))
+            first_author, comma, _ = line_text.partition(",")
+            if comma and re.search(r"\b" + re.escape(author) + r"$", first_author.strip(), re.I):
+                starts.append(_as_rect(line["bbox"]))
+    result = []
+    for match in author_pattern.finditer(text):
+        rect = pymupdf.Rect(chars[match.start()][1])
+        for _, box in chars[match.start() + 1:match.end()]:
+            rect |= box
+        if not any(0 <= rect.x0 - line.x0 < 80 and
+                   line.y0 <= (rect.y0 + rect.y1) / 2 <= line.y1 for line in starts):
+            continue
+        tail = text[match.end():match.end() + 180]
+        # 作者后的参考文献作者表可以跨行，但不能跨列或跨到下一条文献。
+        first_year = re.search(r"\b(?:19|20)\d{2}[a-z]?\b", tail, re.I)
+        if first_year is None or first_year.group(0).casefold() != year.casefold():
+            continue
+        year_box = chars[match.end() + first_year.start()][1]
+        if (abs(year_box.y0 - rect.y0) <= 60 and
+                rect.x0 - 6 <= year_box.x0 <= rect.x0 + min(280, page.rect.width * .52)):
+            result.append(rect)
+    return result
+
+
 def _target_point_for_link(destination: dict[str, Any],
                            paragraphs: list[dict[str, Any]], output_doc: Any,
                            page_mapping: dict[int, int], source_doc: Any,
-                           anchor_text: str = ""
+                           anchor_text: str = "",
+                           reference_identity: tuple[str, str] | None = None
                            ) -> tuple[int | None, list[float] | None, str]:
     if destination.get("type") != "goto":
         return None, None, ""
@@ -871,6 +938,54 @@ def _target_point_for_link(destination: dict[str, Any],
         return None, None, "target_page_missing"
     output_target_page_obj = output_doc[output_target_page]
     point = destination.get("point")
+
+    if reference_identity is not None:
+        source_candidates = _reference_candidates(source_doc[source_target_page], reference_identity)
+        candidates = _reference_candidates(output_target_page_obj, reference_identity)
+        if point:
+            nearby = [box for box in source_candidates if _distance(pymupdf.Point(point), box) <= 16]
+            if len(nearby) == 1:
+                # 同姓同年仍可用原目标的完整条目见证核验；错误落点不能走此分支。
+                witness = _target_anchor_text(source_doc, destination)
+                if witness is not None:
+                    full = _target_text_candidates(output_target_page_obj, witness["text"],
+                                                   _page_text_rect(output_target_page_obj))
+                    if len(full) == 1:
+                        rect = full[0]["rect"]
+                        source_box = _as_rect(witness["source_bbox"])
+                        if all(abs(a - b) <= 1 for a, b in zip(source_box, rect)):
+                            return output_target_page, list(point), "target_reference_preserved"
+                        return output_target_page, [rect.x0, rect.y0], "target_reference_unique"
+        if len(source_candidates) > 1 or len(candidates) > 1:
+            return None, None, "target_anchor_ambiguous"
+        if len(source_candidates) != 1 or len(candidates) != 1:
+            return None, None, "target_anchor_not_found"
+        source_box, rect = source_candidates[0], candidates[0]
+        if (point and _distance(pymupdf.Point(point), source_box) <= 16 and
+                all(abs(a - b) <= 1 for a, b in zip(source_box, rect))):
+            return output_target_page, list(point), "target_reference_preserved"
+        return output_target_page, [rect.x0, rect.y0], "target_reference_unique"
+
+    # 同一命名目的地的作者/年份与分开的图标签/数字必须共用目标解析。
+    # 先验证已知坐标旁的整行文本，原位保留的参考文献不再重找数字。
+    if destination.get("nameddest"):
+        witness = _target_anchor_text(source_doc, destination)
+        target_paragraph = _find_target_paragraph(point, source_target_page, paragraphs)
+        if witness is not None:
+            region = _region_for_link(target_paragraph, output_target_page_obj)
+            candidates = _target_text_candidates(output_target_page_obj, witness["text"], region)
+            source_box = _as_rect(witness["source_bbox"])
+            unchanged = [candidate for candidate in candidates if all(
+                abs(a - b) <= 1.0 for a, b in zip(candidate["rect"], source_box))]
+            if len(unchanged) == 1:
+                return output_target_page, list(point), "target_text_preserved"
+            if len(candidates) == 1:
+                rect = candidates[0]["rect"]
+                return output_target_page, [rect.x0, rect.y0], "target_text_unique"
+            if len(candidates) > 1:
+                return None, None, "target_anchor_ambiguous"
+        if target_paragraph is None:
+            return None, None, "target_anchor_not_found"
 
     # 目标页上的近似位置：源/输出页面的相对坐标。用于在重排后的页面里
     # 选最近的编号候选，也用于没有可用锚文本时的兜底。
@@ -885,7 +1000,7 @@ def _target_point_for_link(destination: dict[str, Any],
             max(0.0, min(output_page.cropbox.height, sy * output_page.cropbox.height)),
         )
 
-    token = str(anchor_text or "").strip()
+    token = "" if destination.get("nameddest") else str(anchor_text or "").strip()
     numbered = bool(token) and (
         bool(_COMPOUND_NUMBER_RE.fullmatch(token)) or _is_citation_number(token)
     )
@@ -973,6 +1088,32 @@ def _insert_link(doc: Any, page: Any, rect: pymupdf.Rect, destination: dict[str,
     return xref
 
 
+def _wrapped_citation_fragments(page: Any) -> list[tuple[pymupdf.Rect, tuple[str, str]]]:
+    """按同一文本块的相邻行提取跨行引用，并分别保留两行实际字形的位置。"""
+    fragments = []
+    raw = _page_extract(page, 'get_text', 'rawdict', _page_text_rect(page))
+    for block in raw.get("blocks", []):
+        lines = block.get("lines", [])
+        for first, second in zip(lines, lines[1:]):
+            upper, lower = pymupdf.Rect(first["bbox"]), pymupdf.Rect(second["bbox"])
+            if (not 0 < lower.y0 - upper.y0 <= 2 * upper.height or
+                    lower.x0 >= upper.x1 or upper.x0 >= lower.x1):
+                continue
+            before = [c for span in first["spans"] for c in span["chars"]]
+            after = [c for span in second["spans"] for c in span["chars"]]
+            text = "".join(c["c"] for c in before) + "\n" + "".join(c["c"] for c in after)
+            boundary = len(before)
+            for match in _AUTHOR_YEAR_RE.finditer(text):
+                if not match.start() < boundary < match.end() - 1:
+                    continue
+                for part in (before[match.start():], after[:match.end() - boundary - 1]):
+                    box = pymupdf.Rect(part[0]["bbox"])
+                    for char in part[1:]:
+                        box |= pymupdf.Rect(char["bbox"])
+                    fragments.append((box, match.groups()))
+    return fragments
+
+
 def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for page_index, page in enumerate(source_doc):
@@ -1002,6 +1143,46 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]]) -> list[dic
                 "source_paragraph": paragraph,
                 "link": link,
             })
+    # 同一目标的作者与年份共用身份见证。仅接受源正文确实带有的作者年份对，
+    # 不从目的地名称猜作者，也不把任意同年份文献当成目标。
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for record in records:
+        destination = record["destination"]
+        if destination.get("type") == "goto":
+            key = (destination.get("page"), destination.get("nameddest"),
+                   tuple(destination.get("point") or ()))
+            groups.setdefault(key, []).append(record)
+    wrapped = {}
+    for group in groups.values():
+        author_votes, year_votes = [], []
+        for index, record in enumerate(group):
+            under = record["source_text"]
+            for match in _AUTHOR_YEAR_RE.finditer(record["source_line"]):
+                if match.group(1).casefold() in under.casefold():
+                    author_votes.append((index, match.groups()))
+                elif under.strip(_SENTENCE_PUNCTUATION).strip() == match.group(2):
+                    year_votes.append((index, match.groups()))
+        votes = author_votes or year_votes
+        identities = {identity for _, identity in votes}
+        if len(identities) > 1:
+            # 单行给出了冲突身份时，只用实际覆盖该热区的跨行引用替换其证据。
+            identities.clear()
+            for index, identity in votes:
+                record = group[index]
+                page_index = record["source_page"]
+                if page_index not in wrapped:
+                    wrapped[page_index] = _wrapped_citation_fragments(source_doc[page_index])
+                rect = _as_rect(record["source_from_unrotated"])
+                center = (rect.tl + rect.br) / 2
+                local = {pair for box, pair in wrapped[page_index] if box.contains(center)}
+                identities.update(local or {identity})
+        if len(identities) == 1:
+            identity = next(iter(identities))
+            for record in group:
+                record["_reference_identity"] = identity
+        elif len(identities) > 1:
+            for record in group:
+                record["_reference_ambiguous"] = True
     return records
 
 
@@ -1056,6 +1237,10 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
     output_page_index = page_mapping.get(source_page_index)
     record = dict(record)
     record["output"] = {}
+    if record.get("_reference_ambiguous"):
+        record["status"] = "unresolved"
+        record["reason"] = "target_anchor_ambiguous"
+        return record
     if destination.get("type") == "unsupported":
         record["status"] = "unsupported"
         record["reason"] = destination.get("reason", "unsupported")
@@ -1115,6 +1300,19 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
     else:
         rect, reason = _find_anchor_rect(
             output_page, anchor, region, expected, ordinal, group_size)
+        identity = record.get("_reference_identity")
+        if rect is None and identity and anchor.get("type") == "text":
+            author, year = identity
+            if re.fullmatch(r"[(（]?\s*" + re.escape(author) + r"\s+et\s+al\.?",
+                            record["source_text"], re.I):
+                # “等”属于作者热区；用随后的同一年份核实引用，年份热区仍单独恢复。
+                author_pattern = _token_pattern(author).pattern
+                translated = re.compile(r"(?<![A-Za-zÀ-ž'’-])" + author_pattern +
+                                        r"\s*等(?=\s*[,，]\s*" + re.escape(year) +
+                                        r"(?![A-Za-z0-9]))", re.I)
+                hits = _match_rects(_text_chars(output_page, region), translated)
+                if len(hits) == 1:
+                    rect, reason = hits[0]["rect"], ""
         if rect is None and region != _page_text_rect(output_page):
             if anchor.get("type") in ("bracket", "paren", "roman", "number") or (
                     anchor.get("type") == "text" and
@@ -1149,7 +1347,8 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
     else:
         target_page, target_point, target_reason = _target_point_for_link(
             destination, paragraphs, output_doc, page_mapping, source_doc,
-            anchor_text=str((record.get("anchor") or {}).get("text") or ""))
+            anchor_text=str((record.get("anchor") or {}).get("text") or ""),
+            reference_identity=record.get("_reference_identity"))
         if target_page is None or target_point is None:
             record["status"] = "unresolved"
             record["reason"] = target_reason or "target_missing"
@@ -1194,6 +1393,64 @@ def _mapping_payload(source_path: str, output_path: str, source_doc: Any,
     }
 
 
+def _clear_owned_links(source_path: str, output_path: str, output_doc: Any,
+                       records: list[dict[str, Any]], mapping_path: str,
+                       log: Callable[[dict[str, Any]], None] | None) -> None:
+    """仅删除源 Rect+目标或上次恢复映射可确认归属的 Link；其它注释保留。"""
+    owned = [
+        (record["source_page"], record["source_from_unrotated"], record["destination"])
+        for record in records
+    ]
+    if os.path.isfile(mapping_path):
+        try:
+            with open(mapping_path, encoding="utf-8") as handle:
+                previous = json.load(handle)
+            if (os.path.normcase(os.path.abspath(previous.get("source", ""))) ==
+                    os.path.normcase(os.path.abspath(source_path)) and
+                    os.path.normcase(os.path.abspath(previous.get("output", ""))) ==
+                    os.path.normcase(os.path.abspath(output_path))):
+                for record in previous.get("links", []):
+                    output = record.get("output") or {}
+                    if record.get("status") != "restored" or not output:
+                        continue
+                    destination = ({"type": "uri", "uri": output["uri"]}
+                                   if "uri" in output else {
+                                       "type": "goto", "page": output.get("target_page"),
+                                       "point": output.get("target_to")})
+                    owned.append((output["page"], output["from"], destination))
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            if log:
+                log({"event": "link_cleanup_mapping_unavailable", "reason": type(error).__name__, "count": 1})
+    for page in output_doc:
+        for existing in page.get_links():
+            rect = _visible_rect_to_unrotated(existing["from"], page)
+            destination = _resolve_destination(output_doc, existing)
+            for page_index, previous_rect, previous_destination in owned:
+                if page_index != page.number or not all(abs(a - b) <= 1 for a, b in zip(rect, previous_rect)):
+                    continue
+                same = destination == previous_destination
+                if destination.get("type") == previous_destination.get("type") == "goto":
+                    same = (destination.get("page") == previous_destination.get("page") and
+                            destination.get("point") is not None and previous_destination.get("point") is not None and
+                            all(abs(a - b) <= 1 for a, b in zip(destination["point"], previous_destination["point"])))
+                if same:
+                    page.delete_link(existing)
+                    break
+
+
+def _failure_summary(item: dict[str, Any]) -> dict[str, Any]:
+    """失败位置：物理页码及原 PDF 左上角点坐标 region；未知区域省略。"""
+    result = {"page": item.get("source_page", -1) + 1,
+              "text": item.get("anchor", {}).get("text", ""),
+              "kind": item.get("kind", ""), "reason": item.get("reason", "")}
+    raw = item.get("source_from_unrotated")
+    if (isinstance(raw, (list, tuple)) and len(raw) == 4 and
+            all(isinstance(v, (int, float)) and not isinstance(v, bool) and _finite(v) for v in raw) and
+            raw[2] > raw[0] >= 0 and raw[3] > raw[1] >= 0):
+        result["region"] = _rect_list(raw)
+    return result
+
+
 def restore_links(source_path: str, output_path: str,
                   paragraph_map: dict[str, Any] | list[dict[str, Any]] | None = None,
                   mapping_path: str | None = None,
@@ -1218,6 +1475,8 @@ def restore_links(source_path: str, output_path: str,
         source_doc._ztf_link_cache = _PageCache()
         output_doc._ztf_link_cache = _PageCache()
         records = _source_links(source_doc, paragraphs)
+        _clear_owned_links(source_path, output_path, output_doc, records,
+                           mapping_path or output_path + ".links.json", log)
         ordinals = _assign_group_ordinals(records)
         page_mapping = _page_map(source_doc, output_doc)
         restored_records = []
@@ -1264,14 +1523,10 @@ def restore_links(source_path: str, output_path: str,
             "by_kind": {name: sum(1 for item in restored_records if item.get("kind") == name)
                         for name in sorted({item.get("kind", "") for item in restored_records})},
             "unresolved_records": [
-                {"page": item.get("source_page", -1) + 1,
-                 "text": item.get("anchor", {}).get("text", ""),
-                 "kind": item.get("kind", ""), "reason": item.get("reason", "")}
+                _failure_summary(item)
                 for item in restored_records if item["status"] == "unresolved"],
             "unsupported_records": [
-                {"page": item.get("source_page", -1) + 1,
-                 "text": item.get("anchor", {}).get("text", ""),
-                 "kind": item.get("kind", ""), "reason": item.get("reason", "")}
+                _failure_summary(item)
                 for item in restored_records if item["status"] == "unsupported"],
         }
         if mapping_path is None:

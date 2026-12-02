@@ -155,10 +155,20 @@ class SaveEquivalenceTests(unittest.TestCase):
 
     def test_disabled_run_failure_cannot_leave_case_passing(self):
         import run_save_equivalence as tool
-        from unittest.mock import patch
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        # 翻译调用已替换，故障报告用例无需启动服务或加载分词器。
+        server_module = SimpleNamespace(
+            MockOpenAIHandler=object(),
+            MockOpenAIServer=Mock(return_value=Mock(server_port=0)),
+        )
         result = {'timing':{'functions':{}}}
         with patch.object(sys, 'argv', ['equivalence', '--samples','P05','--include-disabled',
                                       '--output',str(self.root/'failure-tool')]), \
+             patch.dict(sys.modules, {'mock_openai_server': server_module}), \
+             patch.dict(os.environ), \
+             patch.object(tool, 'OUTPUT', tool.OUTPUT), \
+             patch.object(tool, 'BASE', tool.BASE), \
              patch.object(tool, 'export_baseline', return_value=self.a), \
              patch.object(tool, 'run_translation', side_effect=[result,result,result,RuntimeError('disabled_failed')]), \
              patch.object(tool, 'compare_runs', return_value={'checks':{'pixels':True}}), \

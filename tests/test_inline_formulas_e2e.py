@@ -6,23 +6,49 @@
 
 from __future__ import annotations
 
+import atexit
+import functools
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import pymupdf
 
-os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(Path.home() / ".cache/babeldoc/tiktoken"))
 sys.path.insert(0, str(Path(__file__).parent))
-from mock_openai_server import (
-    MockOpenAIHandler, MockOpenAIServer, _prompt_items, _synthetic_translation,
-)
+# mock 模块导入时初始化 tokenizer；仅本次导入指定已有缓存，随后恢复环境。
+_token_cache = os.environ.get("TIKTOKEN_CACHE_DIR")
+_token_temporary = tempfile.TemporaryDirectory(prefix="formula-tokenizer-")
+try:
+    _local_tokens = (Path(_token_cache) if _token_cache else
+                     Path.home() / ".cache/babeldoc/tiktoken")
+    if not _local_tokens.is_dir():
+        raise RuntimeError("本地 tokenizer 测试资产缺失，离线 E2E 未运行")
+    _private_tokens = Path(_token_temporary.name) / "tiktoken"
+    shutil.copytree(_local_tokens, _private_tokens)
+    os.environ["TIKTOKEN_CACHE_DIR"] = str(_private_tokens)
+    # 缓存目录存在但编码文件缺失时同样禁止下载。
+    with patch("tiktoken.load.read_file", side_effect=RuntimeError(
+            "本地 tokenizer 编码文件缺失，离线 E2E 未运行")):
+        from mock_openai_server import (
+            MockOpenAIHandler,
+            MockOpenAIServer,
+            _prompt_items,
+            _synthetic_translation,
+        )
+finally:
+    if _token_cache is None:
+        os.environ.pop("TIKTOKEN_CACHE_DIR", None)
+    else:
+        os.environ["TIKTOKEN_CACHE_DIR"] = _token_cache
+    _token_temporary.cleanup()
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = Path(os.environ.get("ZTF_FORMULA_TEST_RUNNER") or
@@ -108,8 +134,39 @@ def glyphs(page):
             for char in span["chars"] if not char["c"].isspace()]
 
 
+@functools.cache
+def _test_asset_template():
+    """套件只复制一次本地资产；冷缓存明确报前置条件错误，不下载或写用户缓存。"""
+    original_root = Path.home() / ".cache/babeldoc"
+    folders = ("fonts", "models", "cmap", "tiktoken")
+    missing = [folder for folder in folders if not (original_root / folder).is_dir()]
+    if missing:
+        raise RuntimeError("本地 BabelDOC 测试资产缺失，离线 E2E 未运行：" + ", ".join(missing))
+    temporary = tempfile.TemporaryDirectory(prefix="formula-assets-")
+    atexit.register(temporary.cleanup)
+    template = Path(temporary.name)
+    for folder in folders:
+        shutil.copytree(original_root / folder, template / folder)
+    return template
+
+
+def _link_test_asset(source, destination):
+    """仅链接套件私有副本；跨盘时复制，永不链接用户原缓存。"""
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
 def run_translation(source, destination, runner=RUNNER, pages=None):
+    template = _test_asset_template()
     destination.mkdir(parents=True, exist_ok=True)
+    # 每次翻译的数据库独立，字体/模型来自套件的私有副本。
+    profile = destination / "profile"
+    cache = profile / ".cache/babeldoc"
+    for folder in ("fonts", "models", "cmap", "tiktoken"):
+        if not (cache / folder).exists():
+            shutil.copytree(template / folder, cache / folder, copy_function=_link_test_asset)
     server = MockOpenAIServer(("127.0.0.1", 0), FormulaHandler)
     server.inputs = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -117,6 +174,8 @@ def run_translation(source, destination, runner=RUNNER, pages=None):
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("ZTF_") and "API_KEY" not in key.upper()}
     environment.update({
+        "USERPROFILE": str(profile.resolve()),
+        "TIKTOKEN_CACHE_DIR": str(cache / "tiktoken"),
         "ZTF_OPENAI_API_KEY": "mock-test-key", "ZTF_MAX_OUTPUT_TOKENS": "8192",
         "ZTF_MAX_REQUESTS": "20", "ZTF_REPAIR_FAILED": "1",
         "ZTF_TRANSLATE_REFERENCES": "0", "PYTHONIOENCODING": "utf-8",
@@ -135,7 +194,8 @@ def run_translation(source, destination, runner=RUNNER, pages=None):
         command.extend(["--pages", pages])
     try:
         completed = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace", timeout=600)
+                                   text=True, encoding="utf-8", errors="replace", timeout=600,
+                                   check=False)
     finally:
         server.shutdown()
         thread.join(timeout=2)
@@ -161,7 +221,8 @@ class InlineFormulaIntegrationTest(unittest.TestCase):
         shutil.copyfile(RUNNER, deployed / RUNNER.name)
         for helper_name in (
             "ztf_inline_formulas.py", "ztf_style_guards.py",
-            "ztf_links.py",
+            "ztf_links.py", "ztf_timing.py", "ztf_figure_text.py", "ztf_punctuation_cleanup.py",
+            "ztf_split_precompute.py",
             "ztf_figure_background.py", "ztf_split_types.py",
         ):
             helper = ROOT / "addon/content/python" / helper_name

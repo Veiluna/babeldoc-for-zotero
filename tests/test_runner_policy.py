@@ -23,6 +23,31 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 
+def test_link_paragraph_map_uses_physical_pages_once_with_split_offset() -> None:
+    from types import SimpleNamespace as NS
+
+    def document(numbers):
+        doc = NS(page=[NS(page_number=number,
+            mediabox=NS(box=NS(y2=800)),
+            pdf_paragraph=[NS(unicode="source", box=NS(x=10, y=700, x2=100, y2=720))])
+            for number in numbers])
+        for page in doc.page:
+            if page.page_number is None:
+                del page.page_number
+        return doc
+
+    # 选译第 5、8 页；整篇和独立 PDF 分片都使用零起点物理页号。
+    for numbers, offset, expected in [([4, 7], 0, [4, 7]),
+                                      ([0, 1, 2], 0, [0, 1, 2]),
+                                      ([0, 2], 5, [5, 7]),
+                                      ([None, None], 3, [3, 4])]:
+        doc = document(numbers)
+        snapshots = runner._paragraph_layout_snapshot(doc)
+        mapping = runner._link_paragraph_map(doc, snapshots, offset)["paragraphs"]
+        assert [item["source_page"] for item in mapping] == expected
+        assert [item["output_page"] for item in mapping] == expected
+
+
 def make_record(
     name: str,
     message: str,
@@ -851,6 +876,7 @@ def test_fatal_repair_failure_decision_reports_paragraph_locations() -> None:
 
 
 if __name__ == "__main__":
+    test_link_paragraph_map_uses_physical_pages_once_with_split_offset()
     test_paragraph_classification_reports_written_back_paragraphs_as_translated()
     test_paragraph_classification_preview_is_redacted_and_short()
     test_near_fallback_fragment_expands_caption_box_and_is_removed()
