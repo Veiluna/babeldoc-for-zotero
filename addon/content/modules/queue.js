@@ -69,6 +69,11 @@ var ZoteroTranslateFilesQueue = (function () {
   }
 
   function getFailureCause(text, kind) {
+    if (/Codex/i.test(text)) {
+      if (/限流|额度不足/.test(text)) return "Codex 订阅额度不足或已限流，未切换到 API";
+      if (/找不到本机|只接受 ChatGPT 登录/.test(text)) return "请检查本机 Codex 安装并使用 ChatGPT 登录";
+      return "Codex 订阅翻译已停止，未切换到 API";
+    }
     if (kind === "babeldoc_version") {
       return "自动安装的 BabelDOC 环境版本不正确，请在设置中点击“修复环境”";
     }
@@ -342,8 +347,12 @@ var ZoteroTranslateFilesQueue = (function () {
     };
   }
 
-  function getSettingsError() {
+  function getSettingsError(job) {
     var settings = ZoteroTranslateFilesConfig.getSettings();
+    if (job.useCodex !== !!settings.useCodex) {
+      return new Error("翻译方式已变更，请按当前设置重新加入队列。");
+    }
+    if (settings.useCodex) return null;
     var missing = [];
     if (!settings.baseURL) missing.push("API Base URL");
     if (!settings.apiKey) missing.push("API key");
@@ -753,6 +762,10 @@ var ZoteroTranslateFilesQueue = (function () {
         if (Number.isFinite(totalRequests)) {
           completionText += "（共请求 " + Math.floor(totalRequests) + " 次）";
         }
+        if (job.useCodex && job.codexUsage) {
+          completionText += " · Codex 输入 " + job.codexUsage.input + " / 输出 "
+            + job.codexUsage.output + " token";
+        }
         // 降级原因、表头不可靠提示与日志路径都需要异步本地化；统一写回，
         // 避免后到的异步结果覆盖先到的内容。
         var tableWarningText = "";
@@ -849,7 +862,7 @@ var ZoteroTranslateFilesQueue = (function () {
         return;
       }
 
-      var settingsError = getSettingsError();
+      var settingsError = getSettingsError(job);
       if (settingsError) throw settingsError;
 
       openProgressWindow(job, attachmentItem);
@@ -863,6 +876,7 @@ var ZoteroTranslateFilesQueue = (function () {
         outputMode: job.outputMode,
       });
       translationWarning = translationResult && translationResult.warning;
+      if (job.useCodex && translationResult) job.codexUsage = translationResult.codexUsage;
       translationLogPath = translationResult && translationResult.logPath;
       if (translationLogPath) job.logPath = translationLogPath;
       var rawRequestCount = translationResult && translationResult.requestCount;
@@ -988,6 +1002,7 @@ var ZoteroTranslateFilesQueue = (function () {
       }
 
       var requestedOutputMode = outputMode === "dual" ? "dual" : "mono";
+      var useCodex = !!ZoteroTranslateFilesConfig.getSettings().useCodex;
       var beforeCount = pending.length + (currentJob ? 1 : 0);
       var addedCount = 0;
       var duplicateCount = 0;
@@ -1008,7 +1023,7 @@ var ZoteroTranslateFilesQueue = (function () {
         } catch (error) {
           // Keep an ID-based fallback title if the attachment lookup already fails.
         }
-        var job = { attachmentID: numericID, outputMode: requestedOutputMode };
+        var job = { attachmentID: numericID, outputMode: requestedOutputMode, useCodex: useCodex };
         job.attachmentTitle = getAttachmentTitle(queuedItem, job);
         pending.push(job);
         addedCount++;

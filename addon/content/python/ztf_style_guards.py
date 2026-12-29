@@ -221,7 +221,7 @@ def citation_span_issues(
 
 
 def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=True) -> int:
-    """Move a leading comma to the preceding prose run, outside any style tags.
+    """Move a leading comma or linked full stop to the preceding prose run.
 
     A sentence may cross a column *and* a page. In that case only the second
     boundary carries a sibling id. The adjacent-item rule is restricted to
@@ -238,14 +238,24 @@ def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=Tr
         tail = translated.get(str(current.get("id")))
         if not tail or current.get("layout_label") not in body_labels:
             continue
-        match = re.match(r"^\s*[,，]\s*(?=[\u3400-\u9fff])", tail["output"])
+        match = re.match(
+            r"""^\s*(?P<tag><style\s+id=(?:'\d+'|"\d+")>\s*)?(?P<mark>[,，。])\s*(?=[\u3400-\u9fff])""",
+            tail["output"],
+        )
         if not match:
             continue
+        mark = "。" if match["mark"] == "。" else "，"
+        # A period may close a sentence only across a confirmed two-way link.
+        # Do not infer this from mere adjacency, or move the wrapper with it.
+        linked_only = mark == "。" or match["tag"]
         if current.get("continued_from") is not None:
             prior = by_id.get(str(current["continued_from"]))
             if not prior or prior.get("fragment_id") != current.get("fragment_id"):
                 continue
-        elif (allow_adjacent and i and current.get("fragment_part") == "first"
+            if linked_only and (not current.get("fragment_id") or
+                                str(prior.get("continues_in")) != str(current.get("id"))):
+                continue
+        elif (not linked_only and allow_adjacent and i and current.get("fragment_part") == "first"
               and re.match(r"^[a-z]", current.get("input") or "")
               and tail["output"][match.end():].startswith(("并", "但", "而", "且"))):
             prior = inputs[i - 1]
@@ -257,9 +267,11 @@ def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=Tr
         text = head["output"].rstrip()
         if not re.search(r"[\u3400-\u9fff]", text) or text.endswith(tuple("。！？：；.!?:;")):
             continue
+        if mark == "。" and text.endswith(("，", ",", "、")):
+            continue
         if not text.endswith(("，", ",")):
-            head["output"] = text + "，"
-        tail["output"] = tail["output"][match.end():]
+            head["output"] = text + mark
+        tail["output"] = (match["tag"] or "") + tail["output"][match.end():]
         moved += 1
     return moved
 

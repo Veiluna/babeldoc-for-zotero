@@ -96,6 +96,7 @@ async function testConnection(
     getSettings() {
       if (settingsError) throw settingsError;
       return {
+        useCodex: !!outcome.useCodex,
         baseURL,
         apiKey,
         model: "test-model",
@@ -168,6 +169,9 @@ async function testConnection(
 }
 
 (async () => {
+  const sub = await testConnection({ useCodex: true });
+  assert.equal(sub.requests.length, 0);
+  assert.equal(sub.status.messageID, "babeldoc-for-zotero-pref-codex-active");
   const apiKey = "DEMO/SECRET-ONLY";
   const escapedJSON = '{"error":{"message":"Invalid key: DEMO\\/SECRET-ONLY"}}';
   assert.ok(escapedJSON.includes("DEMO\\/SECRET-ONLY"), "fixture must contain an escaped slash");

@@ -18,6 +18,7 @@ const helperFiles = fs
   .sort();
 const expectedHelpers = [
   "ztf_body_layout.py",
+  "ztf_codex_subscription.py",
   "ztf_dense_plots.py",
   "ztf_figure_background.py",
   "ztf_figure_text.py",
@@ -85,6 +86,7 @@ assert.deepEqual(
   loadedModules,
   [
     "ztf_body_layout.py",
+    "ztf_codex_subscription.py",
     "ztf_figure_background.py",
     "ztf_figure_text.py",
     "ztf_links.py",

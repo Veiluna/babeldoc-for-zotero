@@ -1091,15 +1091,24 @@ def create_completion_adapting(
         notify_start = request_state.get("notify_request_start")
         if callable(notify_start):
             try:
-                notify_start()
+                if request_state.get("subscription"):
+                    notify_start(request_metadata or {})
+                else:
+                    notify_start()
             except Exception:
                 pass
         request_started = time.perf_counter()
         try:
-            response = client.chat.completions.create(**call)
+            if request_state.get("subscription"):
+                # Fail closed even if BabelDOC changes its client construction path.
+                response = request_state["subscription"].create(**call)
+            else:
+                response = client.chat.completions.create(**call)
             return response
         except Exception as error:
             failure = error
+            if request_state.get("subscription"):
+                raise
             # The final independent-fragment rescue is one network attempt,
             # including errors that normally trigger adaptation or recovery.
             if (request_metadata or {}).get("phase") == "fragment_group_split_retry":
@@ -1137,6 +1146,11 @@ def create_completion_adapting(
                 "actual_output_tokens": getattr(usage, "completion_tokens", None),
                 "finish_reason": getattr(choices[0], "finish_reason", None) if choices else None,
             })
+            if request_state.get("subscription"):
+                record.update(engine="codex", requested_model=request_state["subscription_model"],
+                              cached_input_tokens=getattr(usage, "prompt_cache_hit_tokens", None),
+                              token_param=None, max_output_tokens=None)
+                record.pop("items", None)
             if failure is not None:
                 record["error"] = log_safe_error(failure, api_key)
                 record["provider_message"] = provider_message_for_log(failure, api_key, "")
@@ -4976,6 +4990,10 @@ def _install_min_request_patches(
 
     @functools.wraps(original_openai)
     def openai_without_retries(*args: Any, **kwargs: Any) -> Any:
+        if request_state.get("subscription"):
+            if kwargs.get("http_client") is not None:
+                kwargs["http_client"].close()
+            return request_state["subscription"]
         kwargs["max_retries"] = 0
         return original_openai(*args, **kwargs)
 
@@ -7798,6 +7816,7 @@ def _result_payload(
 ) -> dict[str, Any]:
     """Build the ZTF_RESULT payload shared by success and degraded exports."""
     return {
+        "codex_usage": getattr(request_state.get("subscription"), "usage", None),
         "mono": state.get("result") or "",
         "dual": state.get("dual_result") or None,
         # Lets the plugin remember the provider's token-limit parameter.
@@ -7949,7 +7968,26 @@ def main() -> int:
 
     # Remove the key before BabelDOC starts multiprocessing children so they do not inherit it.
     api_key = os.environ.pop("ZTF_OPENAI_API_KEY", "")
-    if not api_key:
+    engine = os.environ.pop("ZTF_TRANSLATION_ENGINE", "api")
+    subscription = None
+    if engine == "codex":
+        for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "AZURE_OPENAI_API_KEY"):
+            os.environ.pop(name, None)
+        if (api_key or _argument_value(sys.argv, "--openai-base-url") != "https://subscription.invalid/v1"
+                or _argument_value(sys.argv, "--openai-model") != "codex-subscription"):
+            _emit("ZTF_ERROR ", {"message": "订阅模式禁止传入 API 凭据或自定义地址。"}, "")
+            return 2
+        helper = _load_helper("ztf_codex_subscription")
+        try:
+            subscription = helper.Client()
+            helper.ensure_login(subscription.cli)
+        except helper.SubscriptionError as error:
+            _emit("ZTF_ERROR ", {"message": str(error), "kind": "codex_login"}, "")
+            return 2
+        # BabelDOC validates the presence of this argument before instantiating
+        # the replaced client. This fixed placeholder has no authentication use.
+        api_key = "ZTF_SUBSCRIPTION_ONLY"
+    elif engine != "api" or not api_key:
         print("Missing ZTF_OPENAI_API_KEY environment variable.", file=sys.stderr, flush=True)
         return 2
 
@@ -8049,15 +8087,24 @@ def main() -> int:
             api_key,
         )
 
-    def notify_request_start() -> None:
-        notify_translation_progress("模型正在翻译", 25)
+    def notify_request_start(batch: dict[str, Any] | None = None) -> None:
+        if not subscription:
+            notify_translation_progress("模型正在翻译", 25)
+            return
+        batch = batch or {}
+        action = "补译" if batch.get("phase") in {"repair", "fragment_group_split_retry"} else "翻译"
+        count = batch.get("item_count")
+        size = f" {count} 段" if count else ""
+        notify_translation_progress(f"Codex 订阅{action}{size}，等待整批返回", 25)
 
     def notify_request_finish() -> None:
-        notify_translation_progress("模型正在翻译", 30)
+        notify_translation_progress("正在校验订阅译文" if subscription else "模型正在翻译", 30)
 
     token_param = os.environ.pop("ZTF_TOKEN_PARAM", "").strip()
     request_state: dict[str, Any] = {
         "request_budget": request_budget,
+        "subscription": subscription,
+        "subscription_model": helper.MODEL if subscription else None,
         # The provider's token-limit parameter, learned by the plugin's
         # connection test; requests still adapt if the provider rejects it.
         "token_param": token_param if token_param in TOKEN_LIMIT_PARAMETERS else "max_tokens",
@@ -8077,6 +8124,7 @@ def main() -> int:
             request_state,
             {
                 "event": "job_started",
+                "engine": engine,
                 "repair_failed": repair_failed,
                 "translate_references": translate_references,
                 "max_requests": max_requests,

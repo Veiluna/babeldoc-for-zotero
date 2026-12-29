@@ -142,6 +142,10 @@ var ZoteroTranslateFilesPreferences = (function () {
 
   async function testAPI(document, window, settings) {
     var statusID = PANE_ID + "-api-status";
+    if (settings.useCodex || document.getElementById(PANE_ID + "-use-codex")?.checked) {
+      setMessage(document, statusID, "babeldoc-for-zotero-pref-codex-active");
+      return;
+    }
     if (!settings.baseURL || !settings.apiKey || !settings.model) {
       setMessage(document, statusID, "babeldoc-for-zotero-pref-api-missing");
       return;
@@ -312,6 +316,19 @@ var ZoteroTranslateFilesPreferences = (function () {
     var pane = document.getElementById(PANE_ID);
     if (!pane || pane.dataset.initialized === "true") return;
     pane.dataset.initialized = "true";
+    var codex = document.getElementById(PANE_ID + "-use-codex");
+    function syncEngine(active) {
+      for (var suffix of ["-base-url", "-api-key", "-model", "-test"]) {
+        var field = document.getElementById(PANE_ID + suffix);
+        if (field) field.disabled = !!active;
+      }
+      setMessage(document, PANE_ID + "-api-status", active
+        ? "babeldoc-for-zotero-pref-codex-active" : "babeldoc-for-zotero-pref-api-idle");
+    }
+    if (codex && typeof codex.addEventListener === "function") {
+      codex.addEventListener("change", function () { syncEngine(codex.checked); });
+      syncEngine(codex.checked || Zotero.Prefs.get("extensions.babeldoc-for-zotero.useCodex", true) === true);
+    }
 
     document.getElementById(PANE_ID + "-test").addEventListener("click", async function (event) {
       var button = event.currentTarget;
@@ -324,7 +341,7 @@ var ZoteroTranslateFilesPreferences = (function () {
         var detail = error && error.message ? String(error.message) : "设置校验失败，请检查输入值。";
         setPlainText(document, PANE_ID + "-api-status", detail);
       } finally {
-        button.disabled = false;
+        button.disabled = !!codex?.checked;
       }
     });
 

@@ -7,6 +7,7 @@ var ZoteroTranslateFilesConfig = (function () {
   var LEGACY_MIGRATION_PREFERENCE = PREFERENCE_PREFIX + "legacyPrefsMigrated";
 
   var preferences = {
+    useCodex: PREFERENCE_PREFIX + "useCodex",
     baseURL: PREFERENCE_PREFIX + "baseURL",
     apiKey: PREFERENCE_PREFIX + "apiKey",
     model: PREFERENCE_PREFIX + "model",
@@ -77,10 +78,12 @@ var ZoteroTranslateFilesConfig = (function () {
       throw new Error(name + " 必须是布尔值。");
     }
 
+    var useCodex = readBoolean("useCodex", false);
     return {
-      baseURL: read("baseURL"),
-      apiKey: read("apiKey"),
-      model: read("model"),
+      useCodex: useCodex,
+      baseURL: useCodex ? "" : read("baseURL"),
+      apiKey: useCodex ? "" : read("apiKey"),
+      model: useCodex ? "" : read("model"),
       downloadSource: getDownloadSource(),
       maxOutputTokens: 50000,
       maxRequests: null,
