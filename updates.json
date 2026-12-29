@@ -3,8 +3,8 @@
     "babeldoc-for-zotero@veiluna.github.io": {
       "updates": [
         {
-          "version": "1.0.0",
-          "update_link": "https://github.com/Veiluna/babeldoc-for-zotero/releases/download/v1.0.0/babeldoc-for-zotero-1.0.0.xpi",
+          "version": "1.1.0",
+          "update_link": "https://github.com/Veiluna/babeldoc-for-zotero/releases/download/v1.1.0/babeldoc-for-zotero-1.1.0.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "6.999",

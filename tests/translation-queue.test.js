@@ -556,6 +556,22 @@ async function fifoDedupeAndContinueAfterFailure() {
 }
 
 async function validatesSettingsBeforeStarting() {
+  const subscription = { useCodex: true };
+  const once = [];
+  const jobs = makeHarness({
+    settings: subscription,
+    runner: { translate: async item => {
+      once.push(item.id);
+      Object.assign(subscription, {useCodex:false, apiKey:"key", baseURL:"https://example.test/v1", model:"paid"});
+      return { outputPath: "sample.pdf", codexUsage: { input: 12, output: 5 } };
+    } },
+  });
+  jobs.items.set(1, {id:1});
+  jobs.items.set(2, {id:2});
+  jobs.queue.enqueue([1, 2]);
+  await jobs.queue.onIdle();
+  assert.deepEqual(once, [1], "订阅任务排队期间切换配置不能调用 API");
+  assert.ok(jobs.progressWindows[0].texts.some(t => t.includes("Codex 输入 12 / 输出 5 token")));
   const failures = [];
   let runnerCalls = 0;
   const harness = makeHarness({

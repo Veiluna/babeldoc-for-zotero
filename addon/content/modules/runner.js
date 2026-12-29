@@ -210,11 +210,13 @@ var ZoteroTranslateFilesRunner = (function () {
     var onProgress = typeof options.onProgress === "function" ? options.onProgress : function () {};
     var outputMode = options.outputMode === "dual" ? "dual" : "mono";
     var settings = ZoteroTranslateFilesConfig.getSettings();
-    var apiKey = settings.apiKey;
+    var useCodex = settings.useCodex === true;
+    var apiKey = useCodex ? "" : settings.apiKey;
     var workDir = null;
     var logPath = null;
     var repairRequestCount = null;
     var fragmentItemCount = null;
+    var codexUsage = null;
     var abortListener = null;
     var proc = null;
 
@@ -227,18 +229,18 @@ var ZoteroTranslateFilesRunner = (function () {
 
     try {
       if (signal && signal.aborted) throw new Error("翻译任务已取消。");
-      if (!settings.apiKey) throw new Error("请先在 Zotero 设置中填写 API key。");
-      if (!settings.baseURL || !settings.model) {
+      if (!useCodex && !apiKey) throw new Error("请先在 Zotero 设置中填写 API key。");
+      if (!useCodex && (!settings.baseURL || !settings.model)) {
         throw new Error("请先填写 API Base URL 和模型名。");
       }
 
-      var normalizedEndpoint = ZoteroTranslateFilesConfig.chatCompletionsURL(settings.baseURL);
+      var normalizedEndpoint = useCodex ? "" : ZoteroTranslateFilesConfig.chatCompletionsURL(settings.baseURL);
       if (normalizedEndpoint.indexOf("?") !== -1) {
         throw new Error(
           "BabelDOC 不支持包含查询参数的 API 地址。请移除 URL 查询参数后再翻译。"
         );
       }
-      var babeldocBaseURL = ZoteroTranslateFilesConfig.openAIBaseURLForBabelDOC(
+      var babeldocBaseURL = useCodex ? "https://subscription.invalid/v1" : ZoteroTranslateFilesConfig.openAIBaseURLForBabelDOC(
         normalizedEndpoint
       );
 
@@ -289,6 +291,7 @@ var ZoteroTranslateFilesRunner = (function () {
         ["ztf_inline_formulas.py", "公式辅助模块"],
         ["ztf_body_layout.py", "中文正文排版模块"],
         ["ztf_dense_plots.py", "密集图形显示优化模块"],
+        ["ztf_codex_subscription.py", "Codex 订阅翻译模块"],
         ["ztf_style_guards.py", "样式保护辅助模块"],
         ["ztf_links.py", "链接恢复辅助模块"],
         ["ztf_timing.py", "保存计时辅助模块"],
@@ -350,7 +353,7 @@ var ZoteroTranslateFilesRunner = (function () {
         "--output", workDir,
         "--working-dir", workingDir,
         "--openai",
-        "--openai-model", settings.model,
+        "--openai-model", useCodex ? "codex-subscription" : settings.model,
         "--openai-base-url", babeldocBaseURL,
         "--lang-in", "en",
         "--lang-out", "zh",
@@ -367,7 +370,7 @@ var ZoteroTranslateFilesRunner = (function () {
       args.push("--no-dual");
 
       // The API key is supplied only through the child environment, never the OS command line.
-      if (args.some(function (argument) { return argument === apiKey; })) {
+      if (apiKey && args.some(function (argument) { return argument === apiKey; })) {
         throw new Error("安全检查失败：API key 不得出现在进程参数中。");
       }
 
@@ -375,11 +378,12 @@ var ZoteroTranslateFilesRunner = (function () {
         command: pythonPath,
         arguments: args,
         environment: {
+          ZTF_TRANSLATION_ENGINE: useCodex ? "codex" : "api",
           ZTF_OPENAI_API_KEY: apiKey,
           ZTF_TRANSLATE_REFERENCES: settings.translateReferences ? "1" : "0",
           ZTF_PRESERVE_DENSE_VECTORS: settings.preserveDenseVectors ? "1" : "0",
           ZTF_SPLIT_DUAL: outputMode === "dual" ? "1" : "0",
-          ZTF_TOKEN_PARAM: settings.tokenParam || "max_tokens",
+          ZTF_TOKEN_PARAM: useCodex ? "max_tokens" : settings.tokenParam || "max_tokens",
           ZTF_JOB_LOG_PATH: logPath,
           PYTHONUTF8: "1",
           PYTHONIOENCODING: "utf-8",
@@ -464,6 +468,14 @@ var ZoteroTranslateFilesRunner = (function () {
           if (event.dual) resultDualPath = String(event.dual);
           var resultRequests = event.requests == null ? NaN : Number(event.requests);
           if (Number.isFinite(resultRequests)) requestCount = Math.max(0, Math.floor(resultRequests));
+          if (useCodex && event.codex_usage) {
+            var usage = event.codex_usage;
+            var valid = function (n) { return Number.isSafeInteger(n) && n >= 0; };
+            if (valid(usage.input) && valid(usage.output)) {
+              codexUsage = { input: usage.input, output: usage.output,
+                cached: valid(usage.cached) && usage.cached <= usage.input ? usage.cached : null };
+            }
+          }
           var repairRequests = event.repair_request_count == null ? NaN : Number(event.repair_request_count);
           if (Number.isFinite(repairRequests)) repairRequestCount = Math.max(0, Math.floor(repairRequests));
           var fragmentItems = event.fragment_item_count == null ? NaN : Number(event.fragment_item_count);
@@ -480,7 +492,7 @@ var ZoteroTranslateFilesRunner = (function () {
           }
           // The runner adapts if the provider rejects the token-limit parameter;
           // remember what worked so the next job uses it from the first request.
-          if (event.token_param && event.token_param !== settings.tokenParam &&
+          if (!useCodex && event.token_param && event.token_param !== settings.tokenParam &&
               ZoteroTranslateFilesConfig && typeof ZoteroTranslateFilesConfig.setTokenParam === "function") {
             try {
               ZoteroTranslateFilesConfig.setTokenParam(String(event.token_param));
@@ -638,6 +650,7 @@ var ZoteroTranslateFilesRunner = (function () {
         preservationWarnings: preservationWarnings,
         linkWarning: linkWarning,
         requestCount: requestCount,
+        codexUsage: codexUsage,
         repairRequestCount: repairRequestCount,
         fragmentItemCount: fragmentItemCount,
         logPath: logPath,

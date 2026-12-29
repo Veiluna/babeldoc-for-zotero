@@ -232,6 +232,23 @@ class FragmentIdentifierTest(unittest.TestCase):
         self.assertEqual(results[1]["output"],"图示")
         self.assertEqual(move(entries, results, runner._BODY_TEXT_LAYOUT_LABELS), 0)
 
+    def test_linked_full_stop_moves_out_of_open_style_without_moving_content(self):
+        entries = [{"id":14,"layout_label":"text","fragment_id":"x","continues_in":15},
+                   {"id":15,"layout_label":"text","fragment_id":"x","continued_from":14}]
+        move = runner._style_guards().place_continuation_commas
+        for tag in ["", "<style id='1'>", '<style id="1">']:
+            suffix = "现有数据集" + ("</style>" if tag else "") + "{v3}"
+            pair = [{"id":14,"output":"公开数据集"},{"id":15,"output":tag+"。"+suffix}]
+            self.assertEqual(move(entries,pair,runner._BODY_TEXT_LAYOUT_LABELS),1)
+            self.assertEqual([x["output"]for x in pair],["公开数据集。",tag+suffix])
+            self.assertEqual(move(entries,pair,runner._BODY_TEXT_LAYOUT_LABELS),0)
+        for text in ["<style id='1'>。</style>文字","。{v1}","。123","……中文"]:
+            pair = [{"id":14,"output":"正文"},{"id":15,"output":text}]
+            self.assertEqual(move(entries,pair,runner._BODY_TEXT_LAYOUT_LABELS),0)
+        for patch in [{"fragment_id":"other"},{"continued_from":None},{"layout_label":"figure_caption"}]:
+            pair = [{"id":14,"output":"正文"},{"id":15,"output":"。现有数据集"}]
+            self.assertEqual(move([entries[0],dict(entries[1],**patch)],pair,runner._BODY_TEXT_LAYOUT_LABELS),0)
+
     def test_unpaired_caption_failed_or_unrelated_items_do_not_lose_text(self):
         entries = [{"id":0,"layout_label":"text"},
                    {"id":1,"layout_label":"text","input":"time and more","fragment_part":"first"}]

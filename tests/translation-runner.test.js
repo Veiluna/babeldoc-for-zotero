@@ -117,6 +117,7 @@ function makeHarness(options = {}) {
           ? ""
           : "ZTF_RESULT " + JSON.stringify(Object.assign(
             { mono: outputPath },
+            options.usage ? { codex_usage: options.usage } : {},
             wantsDual && !options.omitDualOutput ? { dual: dualPath } : {},
             options.requestCount == null ? {} : { requests: options.requestCount },
             options.repairRequestCount == null ? {} : { repair_request_count: options.repairRequestCount },
@@ -181,6 +182,7 @@ function makeHarness(options = {}) {
             baseURL: options.baseURL || "https://api.example.test/v1/chat/completions",
             apiKey,
             model: "test-model",
+            useCodex: options.useCodex,
             preserveDenseVectors: options.preserveDenseVectors,
           };
           return values[name.slice(prefix.length)];
@@ -600,6 +602,16 @@ async function fallsBackToAvailableOutputMode() {
     assert.ok(!JSON.stringify(result.preservationWarnings).includes("SECRET"));
     await result.cleanup();
   }
+  const usage = { input: 150, output: 81, cached: 45 };
+  const codex = makeHarness({ useCodex: true, baseURL: "not-an-api", usage });
+  const dual = await codex.runner.translate(codex.item, { outputMode: "dual" });
+  assert.deepEqual(JSON.parse(JSON.stringify(dual.codexUsage)), usage);
+  const call = codex.calls[0];
+  assert.equal(call.environment.ZTF_TRANSLATION_ENGINE, "codex");
+  assert.ok(!call.environment.ZTF_OPENAI_API_KEY);
+  assert.ok(!JSON.stringify(call).includes(codex.apiKey));
+  assert.ok(!call.arguments.includes("test-model"));
+  assert.equal(call.environment.ZTF_SPLIT_DUAL, "1");
   await copiesResourcesLaunchesSafelyAndParsesProgress();
   await timingMarkerFollowsInstalledResources();
   await supportsBilingualOutputs();

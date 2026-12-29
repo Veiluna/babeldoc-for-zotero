@@ -1,3 +1,4 @@
+pref("extensions.babeldoc-for-zotero.useCodex", false);
 pref("extensions.babeldoc-for-zotero.baseURL", "");
 pref("extensions.babeldoc-for-zotero.apiKey", "");
 pref("extensions.babeldoc-for-zotero.model", "");
