@@ -969,6 +969,159 @@ function fixture(metadata = { info: { Custom: { ZTFSplitLayout: JSON.stringify(l
 function flags(view, index = 0) { return view._pdfPages[index].chars.map(char => !!char.isolated); }
 function down(view, x, y) { view._iframeWindow.fire("pointerdown", { clientX: x, clientY: y, button: 0 }); }
 
+test("Zotero 10 外层初始化未决时仍以 PDF 视图就绪为准", async () => {
+  const f = fixture();
+  f.internal.initializedPromise = new Promise(() => {});
+  const result = await Promise.race([f.module.attachToReader(f.reader),
+    new Promise(resolve => setTimeout(() => resolve(false), 100))]);
+  assert.equal(result, true);
+  f.module.shutdown();
+});
+
+function performanceFixture() {
+  const f = fixture(), view = f.internal._primaryView, win = view._iframeWindow;
+  let timer, count = 0;
+  Object.assign(win, { Promise, setTimeout(fn) { timer = fn; return 1; },
+    clearTimeout() { timer = null; } });
+  const doc = f.pdfDocument;
+  const result = { pages: { 0: { overlays: [{ id: 1 }] } } };
+  doc.getProcessedData = async () => { count++; return result; };
+  view._findController = { _pdfDocument: null, _firstPageCapability: {resolve() {}},
+    setDocument(d) { this.calls++; this._pdfDocument = d; }, calls: 0 };
+  f.context.Components.utils.exportFunction = fn => fn;
+  return { ...f, win, doc, ctrl: view._findController, result, run: () => timer(), count: () => count };
+}
+
+test("搜索提前就绪，同文档后台初始化不重置，换文档正常处理", async () => {
+  const f = performanceFixture(), set = f.ctrl.setDocument;
+  assert.equal(await f.module.attachToReader(f.reader), true);
+  assert.equal(f.ctrl._pdfDocument, f.doc);
+  f.ctrl.setDocument(f.doc);
+  assert.equal(f.ctrl.calls, 1);
+  assert.equal(f.ctrl.setDocument, set);
+  f.ctrl.setDocument(null);
+  assert.equal(f.ctrl.calls, 2);
+  f.module.shutdown();
+});
+
+test("分栏后台解析在空闲后只执行一次，保留原生页数据", async () => {
+  const f = performanceFixture(), get = f.doc.getProcessedData;
+  await f.module.attachToReader(f.reader);
+  const pending = f.doc.getProcessedData();
+  f.win.fire("scroll");
+  assert.equal(f.count(), 0);
+  f.run();
+  assert.equal(await pending, f.result);
+  assert.equal(f.count(), 1);
+  assert.equal(f.doc.getProcessedData, get);
+  assert.equal(f.win.count("scroll"), 0);
+  f.module.shutdown();
+});
+
+function separateWorkerFixture() {
+  const f = performanceFixture();
+  class Worker {}
+  const proxy = { numPages: 2, fingerprints: ["local"], getProcessedData: async () => ({ pages: {} }) };
+  let loads = 0, destroyed = 0;
+  const task = { promise: Promise.resolve(proxy), _worker: {port:new Worker()},
+    async destroy() { destroyed++; } };
+  Object.assign(f.win, { Worker, JSON, pdfjsLib: { getDocument(opts) {
+    assert.equal(opts.isEvalSupported, false);
+    assert.equal(opts.data.length, 8);
+    loads++;
+    return task;
+  } } });
+  Object.assign(f.doc, { loadingTask: {_worker:{port:new Worker()}}, numPages: 2, fingerprints: ["local"],
+    getDownloadInfo: async () => ({length:8}), getData: async () => new Uint8Array(8) });
+  f.context.Components.utils.waiveXrays = v => v;
+  return { ...f, proxy, task, loads: () => loads, destroyed: () => destroyed };
+}
+
+test("后台分析在独立线程完成，释放副本，前台不重复处理", async () => {
+  const f = separateWorkerFixture();
+  await f.module.attachToReader(f.reader);
+  const p = f.doc.getProcessedData();
+  f.run();
+  assert.deepEqual(await p, { pages: {} });
+  assert.equal(f.count(), 0);
+  assert.equal(f.destroyed(), 1);
+  f.module.shutdown();
+  assert.equal(f.destroyed(), 1);
+});
+
+test("副本不可用或不匹配时清理独立任务且仅回退一次", async () => {
+  for (const change of [f => f.proxy.fingerprints = ["other"], f => f.proxy.numPages++,
+    f => f.proxy.getProcessedData = async () => { throw Error("failed"); },
+    f => f.proxy.getProcessedData = async () => null]) {
+    const f = separateWorkerFixture();
+    change(f);
+    await f.module.attachToReader(f.reader);
+    const p = f.doc.getProcessedData();
+    f.run();
+    assert.equal(await p, f.result);
+    assert.equal(f.count(), 1);
+    assert.equal(f.destroyed(), 1);
+    f.module.shutdown();
+  }
+});
+
+test("大文件、长文档、共享或模拟线程均使用原阅读器", async () => {
+  for (const change of [f => f.doc.getDownloadInfo = async () => ({length:40*1024*1024}),
+    f => f.doc.numPages = 120, f => f.win.pdfjsLib.GlobalWorkerOptions = {workerPort:{}},
+    f => f.doc.loadingTask._worker.port = {}]) {
+    const f = separateWorkerFixture();
+    change(f);
+    await f.module.attachToReader(f.reader);
+    const p = f.doc.getProcessedData();
+    f.run();
+    assert.equal(await p, f.result);
+    assert.equal(f.count(), 1);
+    assert.equal(f.loads(), 0);
+    f.module.shutdown();
+  }
+});
+
+test("插件退出释放待处理解析，原生搜索器可再次初始化", async () => {
+  const f = performanceFixture(), get = f.doc.getProcessedData, set = f.ctrl.setDocument;
+  await f.module.attachToReader(f.reader);
+  const pending = f.doc.getProcessedData();
+  f.module.shutdown();
+  assert.equal(f.ctrl.setDocument, set);
+  assert.equal(f.doc.getProcessedData, get);
+  assert.equal(await pending, f.result);
+  assert.equal(f.count(), 1);
+  assert.equal(f.win.count("scroll"), 0);
+});
+
+test("已有分栏页签与页面对应时，直接使用 PDF 页签，不提前读普通文档", async () => {
+  for (const invalid of [false, true]) {
+    const f = performanceFixture();
+    const layoutData = layout();
+    f.doc.numPages = layoutData.pages.length;
+    const labels = layoutData.pages.map(p => String(p.src + 1) + p.part);
+    if (invalid) labels[0] = "i";
+    f.doc.getPageLabels = async () => labels;
+    let calls = 0;
+    const old = f.doc.getPageLabels2 = async () => { calls++; return ["inferred"]; };
+    assert.equal(await f.module.attachToReader(f.reader), true);
+    assert.deepEqual(await f.doc.getPageLabels2(), invalid ? ["inferred"] : labels);
+    assert.equal(calls, invalid ? 1 : 0);
+    assert.equal(f.doc.getPageLabels2, old);
+    f.module.shutdown();
+  }
+});
+
+test("没有划词时合并页面不逐字遍历跨窗口对象", async () => {
+  const f = fixture();
+  const v = f.internal._primaryView;
+  await f.module.attachToReader(f.reader);
+  let reads = 0;
+  const data = { chars: [{get rect() { reads++; return [0,0,1,1]; }}] };
+  assert.equal(v._mergeProcessedPageData(0, data), data);
+  assert.equal(reads, 0);
+  f.module.shutdown();
+});
+
 test("冻结元数据与左下原点坐标，四类起点及跨页隔离", async () => {
   const f = fixture();
   assert.equal(await f.module.attachToReader(f.reader), true);

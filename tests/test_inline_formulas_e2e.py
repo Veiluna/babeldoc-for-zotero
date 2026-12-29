@@ -220,7 +220,8 @@ class InlineFormulaIntegrationTest(unittest.TestCase):
         deployed.mkdir(exist_ok=True)
         shutil.copyfile(RUNNER, deployed / RUNNER.name)
         for helper_name in (
-            "ztf_inline_formulas.py", "ztf_style_guards.py",
+            "ztf_inline_formulas.py", "ztf_style_guards.py", "ztf_body_layout.py",
+            "ztf_dense_plots.py",
             "ztf_links.py", "ztf_timing.py", "ztf_figure_text.py", "ztf_punctuation_cleanup.py",
             "ztf_split_precompute.py",
             "ztf_figure_background.py", "ztf_split_types.py",

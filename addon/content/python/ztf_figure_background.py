@@ -154,6 +154,7 @@ class BackgroundPlan:
     _owner_cache: dict[int, int] = field(default_factory=dict, compare=False, repr=False)
     _converted_bounds: dict[int, tuple[float, float, float, float]] = field(default_factory=dict, compare=False, repr=False)
     excluded_figure_boxes: tuple[tuple[float, float, float, float], ...] = ()
+    page_images: tuple[tuple[float, float, float, float], ...] = ()
 
     def owner(self, item: Any) -> int:
         identity = id(item)
@@ -199,6 +200,7 @@ class BackgroundPlan:
             selected_forms, selected_xobjects, tuple(regions), tuple(self.gutters),
             _converted_bounds=self._converted_bounds,
             excluded_figure_boxes=tuple(region for region in self.figure_boxes if region not in figures),
+            page_images=self.page_images,
         )
 
     def with_gutters(self, gutters: tuple[tuple[float, float], ...]) -> "BackgroundPlan":
@@ -207,7 +209,8 @@ class BackgroundPlan:
 
 
 def build_plan(page: Any, gutters: tuple[tuple[float, float], ...] = (),
-               convert_box: Callable[[Any], Any] | None = None) -> BackgroundPlan:
+               convert_box: Callable[[Any], Any] | None = None, *,
+               background_ids: set[int] | None = None) -> BackgroundPlan:
     """Select chart curves, text, images and Forms without touching formula curves."""
     figures = _figure_boxes(page, convert_box)
     if not figures:
@@ -222,8 +225,12 @@ def build_plan(page: Any, gutters: tuple[tuple[float, float], ...] = (),
     canvas = _bounds(convert(getattr(canvas, "box", canvas))) if canvas is not None else None
     figures_in = tuple(item for item in getattr(page, "pdf_figure", ()) or ()
                        if _chart_paint(_bounds(convert(getattr(item, "box", item))), figures, canvas))
+    # 跨页半透明底纹由版面层完整绘制。不能因为压到表边就只保留表内的一角。
+    page_images = tuple(_bounds(convert(item.box)) for item in getattr(page, "pdf_form", ()) or ()
+                        if background_ids and id(item) in background_ids)
     forms = tuple(item for item in getattr(page, "pdf_form", ()) or ()
-                  if _chart_paint(_bounds(convert(getattr(item, "box", item))), figures, canvas))
+                  if (not background_ids or id(item) not in background_ids)
+                  and _chart_paint(_bounds(convert(getattr(item, "box", item))), figures, canvas))
     removed_xobj_ids = {getattr(item, "xobj_id", None) for item in (*figures_in, *forms)}
     # ``pdf_xobject`` entries are resource carriers, not independent paint
     # operations.  Removing a carrier merely because its reported box is in a
@@ -251,6 +258,7 @@ def build_plan(page: Any, gutters: tuple[tuple[float, float], ...] = (),
         figures, curves, characters, figures_in, forms, xobjects,
         tuple(regions), tuple(gutters),
         _converted_bounds=converted_bounds,
+        page_images=page_images,
     )
 
 
@@ -289,8 +297,13 @@ def remove_selected_objects(page: Any, plan: BackgroundPlan) -> None:
     # 栏归属按源段落下标保存。保留空壳及对象身份，避免正文下标前移。
     for paragraph in getattr(page, 'pdf_paragraph', ()) or ():
         if id(paragraph) in affected_paragraphs and not tuple(_iter_paragraph_chars(paragraph)):
-            has_formula = any(getattr(comp, 'pdf_formula', None) is not None
-                              for comp in paragraph.pdf_paragraph_composition)
+            # 轴标签也可能装在公式对象里。删完最后一个字符后，空公式
+            # 已没有可写的字形；仅含线条或 Form 的公式仍需交给排版器。
+            has_formula = any(
+                getattr(getattr(comp, "pdf_formula", None), key, None)
+                for comp in paragraph.pdf_paragraph_composition
+                for key in ("pdf_character", "pdf_curve", "pdf_form")
+            )
             if not has_formula and hasattr(paragraph, 'unicode'):
                 paragraph.unicode = ''
     if hasattr(page, "pdf_xobject"):
@@ -379,17 +392,31 @@ def _difference_rects(page_rect: tuple[float, float, float, float],
 
 def _redact_outside(source_page: Any, plan: BackgroundPlan) -> None:
     """Keep only the vector/text union in a copied source page."""
+    import pymupdf
+    from ztf_dense_plots import optimize_page
+
+    if plan.page_images:
+        # 这里只处理独立的单页临时副本。底纹已在正文层，避免表内再叠印一次。
+        by_xref = {}
+        for image in source_page.get_image_info(xrefs=True):
+            if image["xref"]:
+                by_xref.setdefault(image["xref"], []).append(image["bbox"])
+        for xref, boxes in by_xref.items():
+            if all(any(max(abs(a-b) for a, b in zip(rect, known)) <= .25
+                       for known in plan.page_images) for rect in boxes):
+                source_page.delete_image(xref)
     # Remove source text outside figure boxes first.  This is separate from
     # graphics redaction so text in a crossing curve's extra rectangle does not
     # leak into the background Form.
-    for block in source_page.get_text("dict").get("blocks", []):
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for block in source_page.get_text("dict", flags=flags).get("blocks", []):
         for line in block.get("lines", []):
             rect = tuple(float(v) for v in line.get("bbox", ()))
             if len(rect) == 4 and not any(_contains(figure, rect) for figure in plan.figure_boxes):
                 source_page.add_redact_annot(rect, fill=False)
     source_page.apply_redactions(images=0, graphics=0, text=0)
-    # 只物理删除框外文字；图形/图片由最后的精确并集剪裁排除，
-    # 保持嵌套 Form、渐变和透明度指令原样，不再改写图形对象。
+    # 在临时底图上处理孤立的数据点层，文字、渐变及其它图形仍交由原 Form 绘制。
+    optimize_page(source_page)
 
 
 def clip_source_layer_outside_figures(page: Any,

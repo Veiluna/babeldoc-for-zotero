@@ -21,3 +21,6 @@ docs/
 .claude/
 .codex/
 ztest/
+
+# 本地代码图谱及临时分析文件
+.ua/

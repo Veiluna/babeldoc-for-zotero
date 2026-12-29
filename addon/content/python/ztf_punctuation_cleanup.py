@@ -9,7 +9,10 @@ text layer and leaves the Chinese punctuation and every other glyph untouched.
 
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import ExitStack
 import os
+import tempfile
 from typing import Any
 
 import pymupdf
@@ -22,7 +25,7 @@ _WHITESPACE = " \t\r\n\u3000"
 
 def _text_chars(page: pymupdf.Page) -> list[tuple[str, pymupdf.Rect]]:
     chars: list[tuple[str, pymupdf.Rect]] = []
-    for block in page.get_text("rawdict")["blocks"]:
+    for block in page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]:
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
@@ -76,143 +79,99 @@ def _removal_indices(text: str) -> list[int]:
     return removals
 
 
-def _redaction_rect(rect: pymupdf.Rect) -> pymupdf.Rect:
-    """The comma's bounding box, inset so it cannot cover a touching glyph.
-
-    MuPDF removes a glyph when a redaction rectangle covers most of its bbox.
-    Touching CJK neighbours share the bbox edge, so insetting by a fraction of
-    a point removes the comma without touching the Chinese punctuation.
-    """
-    inset = 0.2
-    return pymupdf.Rect(
-        rect.x0 + inset, rect.y0 + inset, rect.x1 - inset, rect.y1 - inset
-    )
-
-
-def _page_offsets(source_path: str, output_path: str) -> dict[int, float]:
-    """Left edge of the translated half per page, else 0.
-
-    BabelDOC copies the source page in the left half, so the translated side
-    starts at the source page width; the whole page can be wider than twice
-    that, so half of the output width is not a safe guess.
-    """
-    offsets: dict[int, float] = {}
-    if not source_path:
-        return offsets
-    try:
-        with pymupdf.open(source_path) as source, pymupdf.open(output_path) as output:
-            for index in range(min(len(source), len(output))):
-                source_width = float(source[index].rect.width)
-                output_width = float(output[index].rect.width)
-                offsets[index] = (
-                    source_width
-                    if source_width > 0 and output_width >= source_width * 1.5
-                    else 0.0
-                )
-    except Exception:
+def _targets(chars, offset):
+    """连续绘制的千位分隔符可能分属分子、分母。只允许清理同一基线的邻字。"""
+    text = "".join(value for value, _ in chars)
+    if len(text) != len(chars):
         return {}
-    return offsets
+    targets = {}
+    for index in _removal_indices(text):
+        val, box = chars[index]
+        if box.is_empty or box.x0 < offset:
+            continue
+        # 前置的 ASCII 逗号遇到中文标点时删前者，其它重复标点删后者。
+        following = index + 1
+        while following < len(text) and text[following] in _WHITESPACE:
+            following += 1
+        if val == "," and following < len(text) and text[following] in _CJK_PUNCTUATION:
+            left, right = index, following
+        else:
+            left, right = index - 1, index
+            while left >= 0 and text[left] in _WHITESPACE:
+                left -= 1
+        if left < 0 or (text[left] == text[right] == "," and left + 1 != right):
+            continue
+        a, b = chars[left][1], chars[right][1]
+        height = min(a.height, b.height)
+        if (height <= 0 or a.x0 < offset or abs(a.y1 - b.y1) > .25 * height
+                or not -.15 * height <= b.x0 - a.x1 <= height):
+            continue
+        # 各版本 MuPDF 按字框或实际墨迹判定。内缩边缘并拒绝重叠字形。
+        dx, dy = min(.2, box.width * .1), min(.2, box.height * .1)
+        core = box + (dx, dy, -dx, -dy)
+        if not any(i != index and value.strip() and core.intersects(other)
+                   for i, (value, other) in enumerate(chars)):
+            targets[index] = core
+    return targets
 
 
-def clean_duplicate_punctuation(output_path: str, source_path: str = "") -> dict:
-    """Delete redundant comma glyphs from the finished PDF and save in place."""
-    offsets = _page_offsets(source_path, output_path)
-    document = pymupdf.open(output_path)
-    stats: dict = {"pages": 0, "removed": 0, "failed": False}
-    try:
-        modified = False
-        for page_index in range(document.page_count):
-            page = document[page_index]
-            offset = offsets.get(page_index, 0.0)
-            chars = _text_chars(page)
-            if not chars:
-                continue
-            text = "".join(value for value, _ in chars)
-            removals = [
-                index for index in _removal_indices(text)
-                if index < len(chars)
-                and (
-                    offset <= 0.0
-                    or (chars[index][1].x0 + chars[index][1].x1) / 2.0 >= offset
-                )
-            ]
-            if not removals:
-                continue
-            stats["pages"] += 1
-            for index in removals:
-                try:
-                    page.add_redact_annot(_redaction_rect(chars[index][1]), fill=False)
-                except Exception:
-                    continue
-            try:
-                page.apply_redactions(images=0, graphics=0)
-            except Exception:
-                stats["failed"] = True
-                continue
-            stats["removed"] += len(removals)
-            modified = True
-        if modified:
-            temporary = output_path + ".puncttmp"
-            try:
-                document.save(temporary, garbage=3, deflate=True)
-            except Exception:
-                try:
-                    os.remove(temporary)
-                except OSError:
-                    pass
-                raise
-            document.close()
-            document = None
-            os.replace(temporary, output_path)
-        return stats
-    finally:
-        if document is not None:
-            try:
-                document.close()
-            except Exception:
-                pass
+def _glyphs(chars, excluded=()):
+    # 删除冗余逗号后，同一字串的后续字符可能向左收拢一个字宽。
+    # 保持逐行的字形及数量，允许这类横向收拢。
+    return Counter((value, round(box.y0, 1)) for i, (value, box) in enumerate(chars)
+                   if value.strip() and i not in excluded)
 
 
 def clean_duplicate_punctuation_document(document: Any, source: Any = None) -> dict:
-    """Clean punctuation on an already-open output document without saving."""
-    offsets = {}
-    if source is not None:
-        try:
-            for index in range(min(document.page_count, source.page_count)):
-                source_width = float(source[index].rect.width)
-                output_width = float(document[index].rect.width)
-                offsets[index] = (source_width if source_width > 0 and
-                                  output_width >= source_width * 1.5 else 0.0)
-        except Exception:
-            offsets = {}
-    stats: dict = {"pages": 0, "removed": 0, "failed": False}
-    modified = False
-    for page_index in range(document.page_count):
-        page = document[page_index]
-        offset = offsets.get(page_index, 0.0)
+    """在调用方持有的工作副本清理标点。failed 时调用方须丢弃副本。"""
+    stats = {"pages": 0, "removed": 0, "failed": False, "changed": 0}
+    for index in range(document.page_count):
+        page = document[index]
+        offset = 0.0
+        if source is not None and index < source.page_count:
+            width = float(source[index].rect.width)
+            if 0 < width <= page.rect.width / 1.5:
+                offset = width
         chars = _text_chars(page)
-        if not chars:
+        targets = _targets(chars, offset)
+        if not targets:
             continue
-        text = "".join(value for value, _ in chars)
-        removals = [
-            index for index in _removal_indices(text)
-            if index < len(chars) and (offset <= 0.0 or
-               (chars[index][1].x0 + chars[index][1].x1) / 2.0 >= offset)
-        ]
-        if not removals:
+        # apply_redactions 会一并执行用户尚未应用的删改标记，必须保留该页。
+        if any(kind == pymupdf.PDF_ANNOT_REDACT for _, kind, _ in page.annot_xrefs()):
             continue
-        stats["pages"] += 1
-        for index in removals:
-            try:
-                page.add_redact_annot(_redaction_rect(chars[index][1]), fill=False)
-            except Exception:
-                continue
         try:
+            for rect in targets.values():
+                page.add_redact_annot(rect, fill=False)
             page.apply_redactions(images=0, graphics=0)
+            if _glyphs(_text_chars(page)) != _glyphs(chars, targets):
+                stats["failed"] = True
+                break
         except Exception:
             stats["failed"] = True
-            continue
-        stats["removed"] += len(removals)
-        modified = True
-    stats["changed"] = int(modified)
+            break
+        stats["pages"] += 1
+        stats["removed"] += len(targets)
+    stats["changed"] = int(stats["removed"] > 0 and not stats["failed"])
     return stats
+
+
+def clean_duplicate_punctuation(output_path: str, source_path: str = "") -> dict:
+    """文件入口与单语事务共用一套规则，清理失败不覆盖文档。"""
+    temporary = None
+    try:
+        with ExitStack() as stack:
+            doc = stack.enter_context(pymupdf.open(output_path))
+            source = stack.enter_context(pymupdf.open(source_path)) if source_path else None
+            stats = clean_duplicate_punctuation_document(doc, source)
+            if not stats["changed"]:
+                return stats
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(output_path)),
+                                             suffix=".pdf", delete=False) as handle:
+                temporary = handle.name
+            doc.save(temporary, garbage=3, deflate=True)
+        os.replace(temporary, output_path)
+        temporary = None
+        return stats
+    finally:
+        if temporary and os.path.isfile(temporary):
+            os.unlink(temporary)

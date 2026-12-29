@@ -420,6 +420,28 @@ class CompoundAnchorAndClusterTest(unittest.TestCase):
             links._anchor_from_text("1(d)", "见 Fig. 1(d)。")["text"], "1(d)"
         )
 
+    def test_captions_share_their_number_not_the_spelling_of_the_label(self) -> None:
+        records = [{"source_paragraph": {"id": 3},
+                    "source_from_unrotated": [100, 20*i, 115, 20*i+10],
+                    "anchor": {"type": "label", "label": name, "text": text, "number": number}}
+                   for i, (text, name, number) in enumerate([
+                       ("Fig.", "figure", "11"), ("Fig.", "figure", "12"),
+                       ("Figs", "figure", "11"), ("Table", "table", "11")])]
+        self.assertEqual(links._assign_group_ordinals(records), {0: (0, 2), 2: (1, 2)})
+
+    def test_split_et_al_requires_the_right_author_and_year(self):
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((40, 80), "Reed et al., 2020; Kim et al., 2022; Reed et al., 2022")
+            rect = links._citation_tail_rect(page, page.rect, ("Reed", "2022"), None)
+            self.assertIsNotNone(rect)
+            matches = page.search_for("al.")
+            self.assertEqual([i for i, box in enumerate(matches)
+                              if rect.contains((box.tl + box.br) / 2)], [2])
+            self.assertIsNone(links._citation_tail_rect(page, page.rect, ("Reed", "2018"), None))
+            self.assertIsNone(links._citation_tail_rect(page, page.rect, ("Lee", "2022"), None))
+            self.assertFalse(any(rect.intersects(b) for b in page.search_for("2022")))
+
     def test_citation_cluster_assigns_source_order(self) -> None:
         records = []
         for number in (4, 7, 18):

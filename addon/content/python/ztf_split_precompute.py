@@ -50,7 +50,10 @@ class Precompute:
         self.process = None
         self.log = log
         self.reason = 'not_started'
-        self.wait_seconds = min(10.0, max(1.0, len(layout.get('pages', ()))*0.5))
+        # On Windows the first import of PyMuPDF alone can take over a second.
+        # A ready result is consumed immediately even for short documents.
+        startup = 3.0 if os.name == 'nt' else 1.0
+        self.wait_seconds = min(10.0, max(startup, len(layout.get('pages', ()))*0.5))
         self.inputs = source_inputs(layout, entries)
         self.started = time.perf_counter()
         self.worker_seconds = None
@@ -80,7 +83,7 @@ class Precompute:
 
     def emit(self, event, **fields):
         import ztf_timing as timing
-        if timing.enabled() and self.log:
+        if self.log and (event == 'split_precompute_result' or timing.enabled()):
             self.log({'event': event, **fields})
 
     def stop(self):
@@ -188,7 +191,7 @@ def worker(directory, cancelled):
                 selected = {i for i, value in owners.items() if value == owner}
                 graphic = ((lambda box: False) if owner == MARGIN else
                     (lambda box, c=owner: object_region(tuple(box), analysis[2][number],
-                                                       ((width/2, width/2),)) == c))
+                                                       ((width/2, width/2),), (width, height)) == c))
                 with compose._layer(source, number, selected, graphic, graphic_cache=graphic_cache) as doc:
                     background.clip_source_layer_outside_figures(doc[0], clips)
                     filename = f'{number}-{kind}.pdf'
@@ -213,9 +216,15 @@ if __name__ == '__main__':
     def parent_closed():
         os.read(sys.stdin.fileno(), 1)
         cancelled.set()
-    threading.Thread(target=parent_closed, daemon=True).start()
     exit_code = 0
     try:
+        # NumPy's native module (imported by PyMuPDF 2) needs the Windows CRT
+        # during initialization. A simultaneous blocking read on stdin can
+        # stall that import until the parent closes the pipe. An earlier
+        # parent exit still produces EOF as soon as the monitor starts.
+        if os.name == 'nt':
+            import pymupdf
+        threading.Thread(target=parent_closed, daemon=True).start()
         worker(directory, cancelled)
         cancelled.wait()
     except Exception:

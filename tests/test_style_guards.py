@@ -137,6 +137,31 @@ def test_structural_failure_only_covers_restore_and_placeholder_problems() -> No
     assert not runner._is_structural_quality_failure({"fragment_group_invalid": True})
 
 
+def test_empty_style_runs_are_pruned_before_prompt_and_keep_the_gap() -> None:
+    word, blank, blue, fx = rich(1, "Name"), rich(3, " "), rich(5, "7", "0 0 1 rg"), formula("v7")
+    original = SimpleNamespace(
+        unicode="<style id='1'>Name</style><style id='3'> </style>Fig. <style id='5'>7</style>{v7}",
+        placeholders=[word, blank, blue, fx],
+        original_placeholder_tokens={"{v99}": 1},
+    )
+    cleaned = guards.prune_empty_styles(original)
+    assert cleaned.unicode == "<style id='1'>Name</style> Fig. <style id='5'>7</style>{v7}"
+    assert cleaned.placeholders == [word, blue, fx]
+    assert cleaned.original_placeholder_tokens == {"{v99}": 1}
+    assert len(original.placeholders) == 4 and "id='3'" in original.unicode
+    assert guards.prune_empty_styles(cleaned) is cleaned
+    original.unicode = "first<style id='3'>\u00a0</style>second"
+    assert guards.prune_empty_styles(original).unicode == "first\u00a0second"
+    for unchanged in (
+        "A<style id='3'>42</style>B", "A<style id='4'> </style>B",
+        "<style id='3'> </style><style id='3'> </style>",
+        "<style id='3'>{v7}</style>", "two words",
+    ):
+        original.unicode = unchanged
+        assert guards.prune_empty_styles(original) is original
+    assert guards.prune_empty_styles(None) is None
+
+
 def test_style_related_issue_selects_simplification_only_for_styles() -> None:
     assert guards.style_related_issue(
         {"placeholder_issues": [{"token": "<style id='1'>", "expected": 1, "actual": 0}]}
@@ -159,4 +184,5 @@ if __name__ == "__main__":
     test_translation_validation_rejects_a_moved_citation_even_with_equal_counts()
     test_structural_failure_only_covers_restore_and_placeholder_problems()
     test_style_related_issue_selects_simplification_only_for_styles()
+    test_empty_style_runs_are_pruned_before_prompt_and_keep_the_gap()
     print("style guard regression cases passed")

@@ -218,6 +218,75 @@ class OutputDiscoveryTest(unittest.TestCase):
         )
 
 
+class FragmentIdentifierTest(unittest.TestCase):
+    def test_comma_moves_outside_style_to_the_matched_prefix_only(self):
+        entries = [{"id": 0, "layout_label":"text", "fragment_id":"x"},
+                   {"id": 1, "layout_label":"figure_caption"},
+                   {"id": 2, "layout_label":"text", "fragment_id":"x", "continued_from":0}]
+        results = [{"id":2,"output":"，但结果不同"}, {"id":1,"output":"图示"},
+                   {"id":0,"output":"类似<style id='1'>X</style>"}]
+        move = runner._style_guards().place_continuation_commas
+        self.assertEqual(move(entries, results, runner._BODY_TEXT_LAYOUT_LABELS), 1)
+        self.assertEqual(results[2]["output"],"类似<style id='1'>X</style>，")
+        self.assertEqual(results[0]["output"],"但结果不同")
+        self.assertEqual(results[1]["output"],"图示")
+        self.assertEqual(move(entries, results, runner._BODY_TEXT_LAYOUT_LABELS), 0)
+
+    def test_unpaired_caption_failed_or_unrelated_items_do_not_lose_text(self):
+        entries = [{"id":0,"layout_label":"text"},
+                   {"id":1,"layout_label":"text","input":"time and more","fragment_part":"first"}]
+        results = [{"id":0,"output":"每次生成{v1}"},{"id":1,"output":"，并计算结果。"}]
+        move = runner._style_guards().place_continuation_commas
+        self.assertEqual(move(entries, results, runner._BODY_TEXT_LAYOUT_LABELS), 1)
+        self.assertEqual(results[0]["output"],"每次生成{v1}，")
+        for extra in ({"_ztf_failed":"x"}, {"_ztf_deferred":True}, {"output":"第一段已经结束。"}):
+            pair = [{"id":0,"output":"内容",**extra},{"id":1,"output":"，但仍须验证。"}]
+            self.assertEqual(move(entries, pair, runner._BODY_TEXT_LAYOUT_LABELS), 0)
+            self.assertEqual(pair[1]["output"],"，但仍须验证。")
+
+    def test_complete_short_ending_before_packing_even_with_intervening_caption(self):
+        from types import SimpleNamespace
+        left = "The experimental observations show that this change reduces the performance"
+        right = "of ABC-SCD. Unlike the baseline, it does not require labels."
+        originals = [SimpleNamespace(unicode=v, placeholders=[]) for v in (left, "Figure 1.", right)]
+        items = [{"n":i, "fragment_group":"pair" if i != 1 else None, "fragment_index":i//2}
+                 for i in range(3)]
+        def prepare(item):
+            data = originals[item["n"]]
+            return data.unicode, data
+        prepared, _ = runner.prepare_and_pack_items(items, 2048, prepare, len)
+        for row, expected in zip(prepared, [left + " of ABC-SCD.", "Figure 1.",
+                                             "Unlike the baseline, it does not require labels."]):
+            value, spec = row["prepared_result"]
+            self.assertEqual((value, spec.unicode, row["source_tokens"]), (expected, expected, len(expected)))
+        self.assertEqual([o.unicode for o in originals], [left, "Figure 1.", right])
+        self.assertFalse(runner.validate_translation_output(
+            prepared[0]["prepared_result"][0], "实验观察表明，这一改变会降低性能。", {}, lambda _: 12
+        )["usable"])
+
+    def test_only_move_short_unstyled_endings_with_room_on_both_sides(self):
+        left = "The text explains the reason for the measured difference in the performance"
+        for second in ("of <style id='1'>ABC-SCD</style>. This is the next sentence.",
+                       "of {v1}. This is the next sentence.", "of a model.", "of ABC. Fig. 1.",
+                       "On the next day. Here is a separate sentence.", "of a model without punctuation"):
+            with self.subTest(second=second):
+                self.assertEqual(runner._complete_fragment_ending(left, second), (left, second))
+        self.assertEqual(runner._complete_fragment_ending(left, "of protocols. The next sentence is here."),
+                         (left+" of protocols.", "The next sentence is here."))
+
+    def test_missing_model_in_a_continuation_cannot_hide_behind_a_sentence_stop(self):
+        src = "of ABC-SCD. This leads to better results in the experiments."
+        def valid(source, output):
+            # Isolate identifier validation from the separate token ratio check.
+            return runner.validate_translation_output(source, output, {}, lambda _: 12)
+        self.assertFalse(valid(src, "。这使得实验结果更好。")["usable"])
+        self.assertFalse(valid(src, "。ABC-SCDX的实验结果更好。")["usable"])
+        self.assertTrue(valid(src, "ABC-SCD。这使得实验结果更好。")["usable"])
+        self.assertTrue(valid(src, "ABC‑SCD。这使得实验结果更好。")["usable"])
+        self.assertTrue(valid("of this method. In particular, it improves accuracy.",
+                              "。特别是，该方法提高了准确率。")["usable"])
+
+
 class TableHeaderProperNounTest(unittest.TestCase):
     def test_logged_author_names_are_kept_in_table_headers(self) -> None:
         for name in (

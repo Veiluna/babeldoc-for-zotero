@@ -6,6 +6,7 @@ Run with: python tests/test_review_fixes.py
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -64,6 +65,42 @@ def test_first_page_author_block_is_preserved():
 
     title = _paragraph("A Robust Translation Framework", 300, 400)
     assert not runner._is_first_page_author_block(title, 0)
+
+    # 没有邮箱时，署名串和单位必须同时存在。作者栏中的姓名缩写和
+    # 上标不应触发翻译，更不能把讨论作者或机构的正文留成英文。
+    for text in (
+        "Anna Sanchez, Noah Bruce Martin and Mary A. Yang "
+        "Canadian Institute for Computing (CIC), University of New Brunswick (UNB), Canada",
+        "Chen Lin{v1}, Alice Wong{v2} Department of Physics, Imperial College London",
+        "Renée Salas and Li Wei\nSchool of Engineering, University of Sheffield",
+    ):
+        block = _paragraph(text, 640, 675, label="plain text")
+        assert runner._is_first_page_author_block(block, 0), text
+        assert not runner._is_first_page_author_block(block, 1)
+        block.layout_label = "title"
+        assert not runner._is_first_page_author_block(block, 0)
+    for metadata in (
+        "a Institute of Geospatial Information, Engineering University, Zhengzhou, China "
+        "b National Key Laboratory of Information, Beijing, China",
+        "∗ Corresponding authors. E-mail addresses: jane@uni.edu (J. Doe), sam@uni.edu (S. Lee).",
+    ):
+        assert runner._is_first_page_author_block(_paragraph(metadata, 100, 130), 0)
+    top = _paragraph("Contents lists available at Example Press Example Journal journal homepage: www.example.org/papers", 700, 780)
+    assert runner._is_publisher_masthead(top, 0)
+    assert not runner._is_publisher_masthead(top, 1)
+    assert not runner._is_publisher_masthead(_paragraph("See the journal homepage: www.example.org", 300, 400), 0)
+    for text in (
+        "Anna Sanchez, Mary Yang and Noah Martin",
+        "Department of Physics, Imperial College London",
+        "Anna Sanchez and Li Wei compared two results at Boston University.",
+        "Anna Sanchez and Li Wei, Boston University. We compare the results below.",
+        "A Robust Framework for College and University Admissions",
+        "Data Collection and Evaluation at the University of York",
+        "Model Analysis, Data Preparation and Evaluation",
+        "a Institute of Materials, The University of Wales. Our work uses data from the UK.",
+        "Corresponding authors. E-mail addresses: t@uni.edu. Our results are as follows.",
+    ):
+        assert not runner._is_first_page_author_block(_paragraph(text, 640, 675), 0), text
 
 
 def test_repeated_running_headers_are_preserved_even_when_labeled_body_text():
@@ -461,6 +498,12 @@ def test_body_text_near_the_page_top_is_not_a_stamp():
     assert runner._paragraph_is_marginal_or_stamp(stamp, page)
     doi = _paragraph("DOI: 10.1109/CNS56114.2022.9947235", 30, 40)
     assert runner._paragraph_is_marginal_or_stamp(doi, page)
+    imprint = ("Authors. " + "Article and proceedings title " * 10 +
+               " DOI: 10.1234/5678 ISBN: 978-1-2345-6789-0 Copyright© 2018. All rights reserved.")
+    assert runner._paragraph_is_marginal_or_stamp(_paragraph(imprint, 28, 81, "abandon"), page)
+    assert not runner._paragraph_is_marginal_or_stamp(_paragraph(imprint, 300, 360), page)
+    assert not runner._paragraph_is_marginal_or_stamp(_paragraph(
+        "This research cites a DOI: 10.1234/5678 " + "method " * 48, 30, 80), page)
 
 
 def test_urls_emails_and_author_lines_may_stay_verbatim():
@@ -627,6 +670,75 @@ def test_completion_adapts_to_unsupported_token_and_sampling_parameters():
     assert "temperature" not in completions.calls[-1] and completions.calls[-1]["max_completion_tokens"] == 100
 
 
+def test_chinese_body_gaps_are_removed_without_touching_math_or_names():
+    norm = runner._normalize_translated_punctuation
+    assert norm("分别 计算 变化， 并 进行 比较 。") == "分别计算变化，并进行比较。"
+    assert norm("定义 <style id='1'>变量</style> 与 {v5} 的关系") == "定义<style id='1'>变量</style>与 {v5} 的关系"
+    assert norm("Li Wei, et al. (2019) 与 12.3 mm、GPU 1") == "Li Wei, et al. (2019) 与 12.3 mm、GPU 1"
+    assert norm("第一列  第二列\n正文") == "第一列  第二列\n正文"
+    assert norm("0, 1, 2") == "0, 1, 2"
+    counter = lambda value: max(len(value.split()), 1)
+    assert runner.validate_translation_output(
+        "A B S T R A C T", "摘要", {"layout_label": "title"}, counter)["usable"]
+    assert not runner.validate_translation_output(
+        "A much longer sentence in this abstract must not be skipped.", "摘要",
+        {"layout_label": "plain text"}, counter)["usable"]
+
+
+def test_isolated_invalid_json_rows_quarantine_only_the_bad_object():
+    items = [{"id": n, "input": "test"} for n in range(3)]
+    bad = '[{"id":0,"output":"正文"},\n{"id":1,"output":"bad\\q"},\n{"id":2,"output":"结束"}]'
+    def read(text):
+        return runner.translate_json_items_with_splitting(
+            items, lambda _: (text, "stop"), runner.RequestBudget(1)
+        )
+    result = read(bad)
+    assert result[0]["output"] == "正文" and result[2]["output"] == "结束"
+    assert result[1]["_ztf_failed"]
+    assert all(not r.get("_ztf_failed") for r in read(bad.replace("\\q", "文").replace("}]", "},]")))
+    # Ambiguous IDs, extra prose, a fabricated object inside text and incomplete
+    # rows never provide a recovery boundary.
+    for text in (
+        bad.replace('"id":2', '"id":0'), bad + " alternative", bad.replace('"id":1', '"id":6'),
+        bad.replace("bad", 'bad"}, {"id":0,"output":"'), bad.replace('"id":1', '"id":1,"id":2'),
+    ):
+        assert all(r.get("_ztf_failed") for r in read(text)), text
+
+
+def test_request_evidence_includes_transport_time_without_provider_text():
+    calls = iter(["example-2026-11-01", "unexpected-private-value"])
+    def complete(**kwargs):
+        return SimpleNamespace(
+            model=next(calls), choices=[],
+            usage=SimpleNamespace(prompt_tokens=22, completion_tokens=5)
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "test.jsonl"
+        state = {"job_log_path": log}
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+        for _ in range(2):
+            runner.create_completion_adapting(client, state, 50, model="example", messages=[])
+        first, second = map(json.loads, log.read_text(encoding="utf8").splitlines())
+        assert first["duration_ms"] >= 0 and first["actual_input_tokens"] == 22
+        assert first["response_model"] == "example-2026-11-01"
+        assert second["response_model"] is None
+        assert "unexpected-private-value" not in str(second)
+
+
+def test_output_audit_covers_the_whole_paragraph_without_logging_its_contents():
+    block = SimpleNamespace(unicode="Title", pdf_paragraph_composition=[])
+    document = SimpleNamespace(page=[_page([block])])
+    original = runner.snapshot_paragraph_state(document)
+    block.unicode = "<style id='2'>单元测试</style>{v2}，正文" + "甲" * 100 + "末段"
+    block.pdf_paragraph_composition = [1]
+    records = runner.classify_paragraphs(document, original, output_checks=True)
+    text = "单元测试正文" + "甲" * 100 + "末段"
+    assert records[0]["han_count"] == len(text)
+    assert records[0]["han_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert "末段" not in str(records)
+    assert "han_count" not in runner.classify_paragraphs(document, original)[0]
+
+
 def test_other_errors_are_not_retried_and_the_slot_is_counted_once():
     class _NotFound(Exception):
         status_code = 404
@@ -649,6 +761,10 @@ def test_other_errors_are_not_retried_and_the_slot_is_counted_once():
 
 if __name__ == "__main__":
     test_first_page_author_block_is_preserved()
+    test_chinese_body_gaps_are_removed_without_touching_math_or_names()
+    test_isolated_invalid_json_rows_quarantine_only_the_bad_object()
+    test_request_evidence_includes_transport_time_without_provider_text()
+    test_output_audit_covers_the_whole_paragraph_without_logging_its_contents()
     test_completion_adapts_to_unsupported_token_and_sampling_parameters()
     test_other_errors_are_not_retried_and_the_slot_is_counted_once()
     test_verbatim_outputs_and_existing_short_label_policy()

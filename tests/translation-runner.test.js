@@ -181,6 +181,7 @@ function makeHarness(options = {}) {
             baseURL: options.baseURL || "https://api.example.test/v1/chat/completions",
             apiKey,
             model: "test-model",
+            preserveDenseVectors: options.preserveDenseVectors,
           };
           return values[name.slice(prefix.length)];
         },
@@ -226,7 +227,8 @@ async function copiesResourcesLaunchesSafelyAndParsesProgress() {
   assert.ok(harness.copiedFiles.some(entry => entry[0] === "copy-input" && entry[2].endsWith("\\input.pdf")));
   const runnerDirectory = path.win32.dirname(harness.calls[0].arguments[0]);
   for (const helperName of [
-    "ztf_inline_formulas.py", "ztf_style_guards.py",
+    "ztf_inline_formulas.py", "ztf_style_guards.py", "ztf_body_layout.py",
+    "ztf_dense_plots.py",
     "ztf_links.py",
     "ztf_timing.py",
   ]) {
@@ -253,6 +255,7 @@ async function copiesResourcesLaunchesSafelyAndParsesProgress() {
   assert.equal(call.environment.ZTF_MAX_REQUESTS, undefined);
   assert.equal(call.environment.ZTF_REPAIR_FAILED, undefined);
   assert.equal(call.environment.ZTF_TRANSLATE_REFERENCES, "0");
+  assert.equal(call.environment.ZTF_PRESERVE_DENSE_VECTORS, "0");
   assert.equal(call.environment.ZTF_TOKEN_PARAM, "max_tokens");
   assert.match(call.environment.ZTF_JOB_LOG_PATH, /\\logs\\.*-ABCD1234\.jsonl$/);
   const workingDir = args[args.indexOf("--working-dir") + 1];
@@ -473,10 +476,11 @@ async function abortKillsTheChildAndCleansUp() {
 
 async function supportsBilingualOutputs() {
   for (const mode of ["mono", "dual"]) {
-    const harness = makeHarness();
+    const harness = makeHarness({ preserveDenseVectors: true });
     const result = await harness.runner.translate(harness.item, { outputMode: mode });
     const args = harness.calls[0].arguments;
     const environment = harness.calls[0].environment;
+    assert.equal(environment.ZTF_PRESERVE_DENSE_VECTORS, "1");
     // BabelDOC 两种模式都只出单语；分栏双语由 runner 按 ZTF_SPLIT_DUAL 合成。
     assert.ok(args.includes("--no-dual"), "BabelDOC never writes its own dual PDF");
     if (mode === "mono") {

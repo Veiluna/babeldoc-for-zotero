@@ -56,6 +56,33 @@ def page():
 
 
 class FigureBackgroundTests(unittest.TestCase):
+    def test_consumed_label_in_empty_formula_does_not_reach_writer_as_live_text(self):
+        p = page()
+        def label(curves):
+            part = paragraph()
+            part.unicode = "Axis label"
+            comp = part.pdf_paragraph_composition[0]
+            comp.pdf_formula = NS(pdf_character=[char("A", (120, 120, 140, 140))],
+                                  pdf_curve=curves, pdf_form=[])
+            return part
+        empty = label([])
+        curve = label([NS(box=box(120, 120, 140, 140))])
+        p.pdf_paragraph = [empty, curve]
+        background.remove_selected_objects(p, background.build_plan(p))
+        self.assertEqual(empty.unicode, "")
+        self.assertEqual(curve.unicode, "Axis label")
+
+    def test_verified_stationery_never_becomes_a_clipped_chart(self):
+        p = page()
+        mark = NS(box=box(40, 70, 550, 350), xobj_id=2, form_type="image")
+        diagram = NS(box=box(105, 110, 295, 290), xobj_id=2, form_type="image")
+        p.pdf_form = [mark, diagram]
+        plan = background.build_plan(p, background_ids={id(mark)}, gutters=((300, 300),))
+        self.assertEqual(plan.selected_forms, (diagram,))
+        self.assertEqual(plan.for_owner(0).page_images, ((40, 70, 550, 350),))
+        background.remove_selected_objects(p, plan)
+        self.assertEqual(p.pdf_form, [mark])
+
     def test_removing_chart_form_keeps_parent_fonts_used_by_outside_body(self):
         p = page()
         body = char('body', (20, 20, 60, 40))

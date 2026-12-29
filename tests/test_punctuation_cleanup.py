@@ -55,6 +55,37 @@ class RemovalIndexTest(unittest.TestCase):
 
 
 class PdfCleanupTest(unittest.TestCase):
+    def test_stacked_commas_in_fractions_are_not_duplicates(self):
+        # PDF 写入顺序不等于阅读顺序，两个千位分隔符可能连续绘制。
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((82, 61), "1", fontsize=7)
+            page.insert_text((80, 61), ",", fontsize=7)
+            page.insert_text((82, 68), ",", fontsize=7)
+            page.insert_text((84, 68), "000", fontsize=7)
+            before = page.get_text()
+            self.assertIn(",,", "".join(before.split()))
+            stats = cleanup.clean_duplicate_punctuation_document(doc)
+            self.assertEqual(stats["removed"], 0)
+            self.assertEqual(page.get_text(), before)
+
+    def test_protects_unrelated_text_and_unapplied_user_redactions(self):
+        with pymupdf.open() as doc:
+            p = doc.new_page()
+            p.insert_text((40, 80), "retain this")
+            p.add_redact_annot(p.search_for("retain")[0])
+            p.insert_text((40, 130), "参考[7],，随后", fontname="china-s")
+            stats = cleanup.clean_duplicate_punctuation_document(doc)
+            self.assertEqual(stats["changed"], 0)
+            self.assertIn("retain this", p.get_text())
+            self.assertEqual(len(list(p.annots())), 1)
+
+    def test_references_with_source_commas_separated_by_spaces_are_not_changed(self):
+        with pymupdf.open() as doc:
+            p = doc.new_page()
+            p.insert_text((40, 80), "Smith J., , and Lee P., 2019.")
+            self.assertEqual(cleanup.clean_duplicate_punctuation_document(doc)["removed"], 0)
+
     def test_removes_duplicate_comma_glyph_from_pdf(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

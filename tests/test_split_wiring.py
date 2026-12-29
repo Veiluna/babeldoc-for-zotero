@@ -321,6 +321,7 @@ class SplitWiringTests(unittest.TestCase):
             "babeldoc.format.pdf.document_il.midend.il_translator": {
                 "ILTranslator": type("ILTranslator", (), {
                     "post_translate_paragraph": unused, "pre_translate_paragraph": unused,
+                    "get_translate_input": unused,
                 }),
             },
             "babeldoc.format.pdf.document_il.midend.il_translator_llm_only": {
@@ -334,11 +335,13 @@ class SplitWiringTests(unittest.TestCase):
             "babeldoc.format.pdf.document_il.midend.paragraph_finder": {
                 "ParagraphFinder": type("ParagraphFinder", (), {
                     "_group_characters_into_paragraphs": unused,
+                    "_split_paragraph_into_lines": unused,
                 }),
             },
             "babeldoc.format.pdf.document_il.midend.typesetting": {"Typesetting": Typesetting},
             "babeldoc.format.pdf.document_il.midend.styles_and_formulas": {
                 "StylesAndFormulas": type("StylesAndFormulas", (), {
+                    "collect_contained_elements": unused,
                     "_classify_characters_in_composition": unused,
                 }),
             },

@@ -147,7 +147,11 @@ def _confirmed_plot(page: pymupdf.Page, region: pymupdf.Rect, drawings: list[dic
                     cells.append(pymupdf.Rect(item[1]))
                     colors.add(tuple(drawing["fill"]))
     if has_curve:
-        ticks = [line for line in _source_lines(page, region)
+        # 位图等比适配时，实际像素框比预留的轴框小。仅在识别刻度时
+        # 接受紧挨左/下边界的数字，恢复文字仍然严格限制在图内。
+        margin = min(6.0, min(region.width, region.height) * .06)
+        tick_area = region + (-margin, 0, 0, margin)
+        ticks = [line for line in _source_lines(page, tick_area)
                  if abs(line["angle"]) < 1 and re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", line["text"])]
         for index, first in enumerate(ticks):
             for second in ticks[index + 1:]:

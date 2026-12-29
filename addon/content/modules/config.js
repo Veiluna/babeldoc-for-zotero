@@ -12,6 +12,7 @@ var ZoteroTranslateFilesConfig = (function () {
     model: PREFERENCE_PREFIX + "model",
     downloadSource: PREFERENCE_PREFIX + "downloadSource",
     translateReferences: PREFERENCE_PREFIX + "translateReferences",
+    preserveDenseVectors: PREFERENCE_PREFIX + "preserveDenseVectors",
     // Learned, not user-facing: "max_tokens" or "max_completion_tokens".
     tokenParam: PREFERENCE_PREFIX + "tokenParam",
   };
@@ -85,6 +86,7 @@ var ZoteroTranslateFilesConfig = (function () {
       maxRequests: null,
       repairFailed: true,
       translateReferences: readBoolean("translateReferences", false),
+      preserveDenseVectors: readBoolean("preserveDenseVectors", false),
       tokenParam: TOKEN_LIMIT_PARAMETERS.indexOf(read("tokenParam")) !== -1
         ? read("tokenParam")
         : "max_tokens",

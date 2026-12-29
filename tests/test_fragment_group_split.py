@@ -65,6 +65,7 @@ def _fake_modules():
     il_translator = type("ILTranslator", (), {
         "post_translate_paragraph": apply,
         "pre_translate_paragraph": _unused,
+        "get_translate_input": _unused,
     })
     openai_translator = type("OpenAITranslator", (), {})
     attributes_by_module = {
@@ -83,6 +84,7 @@ def _fake_modules():
         "babeldoc.format.pdf.document_il.midend.paragraph_finder": {
             "ParagraphFinder": type("ParagraphFinder", (), {
                 "_group_characters_into_paragraphs": _unused,
+                "_split_paragraph_into_lines": _unused,
             }),
         },
         "babeldoc.format.pdf.document_il.midend.typesetting": {
@@ -96,6 +98,7 @@ def _fake_modules():
         },
         "babeldoc.format.pdf.document_il.midend.styles_and_formulas": {
             "StylesAndFormulas": type("StylesAndFormulas", (), {
+                "collect_contained_elements": _unused,
                 "_classify_characters_in_composition": _unused,
             }),
         },

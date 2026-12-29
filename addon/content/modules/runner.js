@@ -287,6 +287,8 @@ var ZoteroTranslateFilesRunner = (function () {
       // them by path and never executes from inside the addon directory.
       var pythonHelpers = [
         ["ztf_inline_formulas.py", "公式辅助模块"],
+        ["ztf_body_layout.py", "中文正文排版模块"],
+        ["ztf_dense_plots.py", "密集图形显示优化模块"],
         ["ztf_style_guards.py", "样式保护辅助模块"],
         ["ztf_links.py", "链接恢复辅助模块"],
         ["ztf_timing.py", "保存计时辅助模块"],
@@ -375,6 +377,7 @@ var ZoteroTranslateFilesRunner = (function () {
         environment: {
           ZTF_OPENAI_API_KEY: apiKey,
           ZTF_TRANSLATE_REFERENCES: settings.translateReferences ? "1" : "0",
+          ZTF_PRESERVE_DENSE_VECTORS: settings.preserveDenseVectors ? "1" : "0",
           ZTF_SPLIT_DUAL: outputMode === "dual" ? "1" : "0",
           ZTF_TOKEN_PARAM: settings.tokenParam || "max_tokens",
           ZTF_JOB_LOG_PATH: logPath,
