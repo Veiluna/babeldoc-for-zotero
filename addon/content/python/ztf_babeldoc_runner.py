@@ -6,6 +6,7 @@ import contextlib
 import copy
 import datetime
 import functools
+import hashlib
 import itertools
 import html
 import importlib.metadata
@@ -44,8 +45,13 @@ CONSISTENCY_SYSTEM_PROMPT = (
     "a column or page break; continues_in / continued_from give the id of the other part "
     "when it is in the same request. Translate only that item's own fragment, so that "
     "each output covers exactly its own source text: do not move content between items, "
-    "and never return an empty output. Return exactly the JSON array format required by the "
-    "surrounding prompt, with one output item for each input item and no extra text."
+    "and never return an empty output. Keep model and dataset identifiers even at the "
+    "start of a continuation. Join the preceding text naturally without opening with "
+    "sentence punctuation. Do not repeat styled figure or table labels outside their tags. "
+    "Return exactly the JSON array format required by the "
+    "surrounding prompt. Write one compact object per line in input order, id first "
+    "then output. Escape double quotes, backslashes and line breaks in JSON strings. "
+    "Do not add commentary or markdown."
 )
 
 _PLACEHOLDER_TOKEN_RE = re.compile(
@@ -214,7 +220,29 @@ def _install_figure_background_hook(
             if source_pdf:
                 import pymupdf
                 source = pymupdf.open(source_pdf)
+                request_state["body_background_forms"] = _load_helper(
+                    "ztf_body_layout"
+                ).repeated_text_backgrounds(getattr(document, "page", ()) or (), source)
+            body_layout = _load_helper("ztf_body_layout")
             for page in getattr(document, "page", ()) or ():
+                stops = body_layout.join_detached_stops(page)
+                if stops:
+                    _write_job_log(request_state, {
+                        "event": "detached_stops_joined", "page": page.page_number + 1,
+                        "count": stops,
+                    }, api_key)
+                words = body_layout.join_detached_words(page)
+                if words:
+                    _write_job_log(request_state, {
+                        "event": "detached_words_joined", "page": page.page_number + 1,
+                        "count": words,
+                    }, api_key)
+                joined = body_layout.join_caption_edges(page)
+                if joined:
+                    _write_job_log(request_state, {
+                        "event": "caption_fragments_joined", "page": page.page_number + 1,
+                        "fragments": joined,
+                    }, api_key)
                 plan = helper.remembered(page)
                 if plan is None:
                     convert = None
@@ -224,7 +252,8 @@ def _install_figure_background_hook(
                         def convert(box, _matrix=matrix):
                             return tuple(pymupdf.Rect(box.x, box.y, box.x2, box.y2) * _matrix)
 
-                    plan = helper.build_plan(page, convert_box=convert)
+                    plan = helper.build_plan(page, convert_box=convert,
+                                             background_ids=request_state.get("body_background_forms"))
                     original_texts = {
                         id(p): getattr(p, "unicode", "")
                         for p in getattr(page, "pdf_paragraph", ()) or ()
@@ -270,6 +299,7 @@ def _forget_figure_background(request_state: dict[str, Any]) -> None:
     request_state.pop("figure_background_plans", None)
     request_state.pop("figure_background_config", None)
     request_state.pop("figure_background_captured", None)
+    request_state.pop("body_background_forms", None)
     request_state.pop("figure_background_source_texts", None)
     helper = _figure_background_helper()
     for page in pages:
@@ -817,6 +847,51 @@ def merge_document_pending_items(
     )
 
 
+def _complete_fragment_ending(left: str, right: str) -> tuple[str, str]:
+    """Keep a short English qualifier with its noun before translating into Chinese.
+
+    Chinese normally places the qualifier first. Independently translating it
+    on the next page can lose it or add a second, unrelated comparison.
+    Only move plain text, never a placeholder, a reference or an entire item.
+    """
+    if not re.search(r"[a-z]\s*$", left):
+        return left, right
+    tail = re.match(
+        r"^\s*((?:of|for|on|in|by|with) [A-Za-z][A-Za-z0-9‐‑– -]{0,30}\.)\s+"
+        r"(?=[A-Z])", right,
+    )
+    if not tail:
+        return left, right
+    suffix, rest = tail[1], right[tail.end():]
+    if len(suffix) * 3 > len(left) or len(rest.strip()) < 20:
+        return left, right
+    return left.rstrip() + " " + suffix, rest
+
+
+def _rebalance_fragment_inputs(items: list[dict[str, Any]]) -> None:
+    pairs: dict[str, dict[int, dict[str, Any]]] = {}
+    for item in items:
+        group, index = item.get("fragment_group"), item.get("fragment_index")
+        if group and index in (0, 1):
+            pairs.setdefault(group, {})[index] = item
+    for pair in pairs.values():
+        if len(pair) != 2:
+            continue
+        left, right = (pair[i]["prepared_result"][0] for i in (0, 1))
+        texts = _complete_fragment_ending(left, right)
+        if texts == (left, right):
+            continue
+        for i, text in enumerate(texts):
+            item = pair[i]
+            result = list(item["prepared_result"])
+            result[0] = text
+            if len(result) > 1 and hasattr(result[1], "unicode"):
+                result[1] = copy.copy(result[1])
+                result[1].unicode = text
+            item["prepared_result"] = tuple(result)
+            item["ending_rebalanced"] = True
+
+
 def prepare_and_pack_items(
     items: list[dict[str, Any]],
     max_output_tokens: int,
@@ -832,9 +907,11 @@ def prepare_and_pack_items(
             continue
         prepared_item = dict(item)
         prepared_item["prepared_result"] = prepared
-        prepared_item["source_tokens"] = max(0, int(token_counter(prepared[0])))
         prepared_items.append(prepared_item)
 
+    _rebalance_fragment_inputs(prepared_items)
+    for item in prepared_items:
+        item["source_tokens"] = max(0, int(token_counter(item["prepared_result"][0])))
     packed = pack_items_by_output_budget(
         prepared_items,
         max_output_tokens,
@@ -963,6 +1040,20 @@ def parameter_adaptation(error: Any) -> str | None:
     return None
 
 
+def _confirmed_response_model(response: Any, requested: Any, api_key: str) -> str | None:
+    """Only log the requested identifier or its dated release, never provider text."""
+    name = getattr(response, "model", None)
+    if not isinstance(name, str) or not isinstance(requested, str) or not requested:
+        return None
+    if _safe_log_identifier(name, api_key) != name:
+        return None
+    if name == requested or (
+        name.startswith(requested) and re.fullmatch(r"-\d{4}-\d{2}-\d{2}", name[len(requested):])
+    ):
+        return name
+    return None
+
+
 def create_completion_adapting(
     client: Any,
     request_state: dict[str, Any],
@@ -1003,6 +1094,7 @@ def create_completion_adapting(
                 notify_start()
             except Exception:
                 pass
+        request_started = time.perf_counter()
         try:
             response = client.chat.completions.create(**call)
             return response
@@ -1030,6 +1122,7 @@ def create_completion_adapting(
             else:
                 raise
         finally:
+            elapsed_ms = round((time.perf_counter() - request_started) * 1000, 3)
             usage = getattr(response, "usage", None)
             choices = getattr(response, "choices", None)
             record = dict(request_metadata or {"phase": "main", "item_count": 0})
@@ -1038,6 +1131,9 @@ def create_completion_adapting(
                 "request_index": budget.requests if budget is not None else network_attempt,
                 "token_param": next(name for name in TOKEN_LIMIT_PARAMETERS if name in call),
                 "max_output_tokens": token_limit,
+                "duration_ms": elapsed_ms,
+                "response_model": _confirmed_response_model(response, call.get("model"), api_key),
+                "actual_input_tokens": getattr(usage, "prompt_tokens", None),
                 "actual_output_tokens": getattr(usage, "completion_tokens", None),
                 "finish_reason": getattr(choices[0], "finish_reason", None) if choices else None,
             })
@@ -1395,7 +1491,13 @@ _CJK_PUNCT_AFTER_COMMA_RE = re.compile(r",(\s*)([，；。！？、])")
 _DUPLICATE_CJK_PUNCT_RE = re.compile(r"([，；。！？、])\1+")
 
 
-def _normalize_translated_punctuation(text: Any) -> Any:
+_CJK_WORD_GAP_RE = re.compile(
+    r"(?<=[\u3400-\u9fff，。；：、！？（）《》“”])"
+    r"(?P<end></style>)?[ \u00a0](?=(?:<style id='[^']+'>)?[\u3400-\u9fff，。；：、！？（）《》“”])"
+)
+
+
+def _normalize_translated_punctuation(text: Any, paragraph: Any = None) -> Any:
     """Remove an English comma left before Chinese punctuation.
 
     The model sometimes returns "[0, 1], ；" / "[0, 1], ，": the bracket keeps
@@ -1406,7 +1508,31 @@ def _normalize_translated_punctuation(text: Any) -> Any:
     if not isinstance(text, str) or not text:
         return text
     normalized = _CJK_PUNCT_AFTER_COMMA_RE.sub(r"\2", text)
-    return _DUPLICATE_CJK_PUNCT_RE.sub(r"\1", normalized)
+    normalized = _DUPLICATE_CJK_PUNCT_RE.sub(r"\1", normalized)
+    if "<style" in normalized:
+        # The link carries the styled label. Keep it when an unstyled copy
+        # has been added in the translation of the surrounding sentence.
+        source = getattr(paragraph, "unicode", "") or ""
+        def restore_label(match):
+            kind = r"fig(?:ure)?s?" if match["label"] == "图" else r"tab(?:le)?s?"
+            if re.search(rf"\b{kind}\.?\s*{match['n']}(?!\d)", source, re.I):
+                return match["prefix"] + match["styled"]
+            return match[0]
+        normalized = re.sub(
+            r"(?P<prefix>^|[。！？；，：、（(如见从对与和据在由])(?P<label>[图表])\s*"
+            r"(?P<styled><style\b[^>]*>(?P=label)</style>\s*(?:<style\b[^>]*>)?(?P<n>\d+))",
+            restore_label, normalized)
+    if getattr(paragraph, "layout_label", "") in {"figure_caption", "table_caption", "table_title"}:
+        title = re.match(r"^\s*(fig(?:ure)?\.?|table)\s*(\d+)\s*[:：.]",
+                         getattr(paragraph, "unicode", "") or "", re.I)
+        if title:
+            label = "图" if title[1].lower().startswith("f") else "表"
+            tags = r"(?:\s|</?style\b[^>]*>)*"
+            normalized = re.sub(
+                rf"^({tags}{label})[。.](?={tags}{title[2]}(?!\d))", r"\1", normalized)
+    # Models sometimes keep English word spaces throughout a Chinese line.
+    # Preserve numeric units, western names, tabs and deliberate wide gaps.
+    return _CJK_WORD_GAP_RE.sub(r"\g<end>", normalized)
 
 
 def _apply_translation_output(
@@ -1525,9 +1651,14 @@ def _is_fragment_item(item: dict[str, Any]) -> bool:
     )
 
 
-# The first-page author-block rule requires an e-mail address as evidence.
+# Grouped email addresses and superscripts are common in paper bylines.
 _EMAIL_EVIDENCE_PATTERN = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\}\s*@\s*[\w.-]+"
 _EMAIL_EVIDENCE_RE = re.compile(_EMAIL_EVIDENCE_PATTERN)
+_AFFILIATION_RE = re.compile(
+    r"\b(?:University|Institute|Department|College|School|Laboratory|Faculty|"
+    r"Research Cent(?:er|re))\b"
+)
+_BYLINE_JOINERS = {"and", "of", "for", "de", "van", "da", "von", "di", "del", "at"}
 
 
 _PROSE_MIN_LOWERCASE_WORDS = 4
@@ -1903,14 +2034,52 @@ def _verbatim_echo_allowed(
     )
 
 
-def _is_first_page_author_block(paragraph: Any, page_index: int) -> bool:
-    text = getattr(paragraph, "unicode", "") or ""
-    has_email_evidence = bool(_EMAIL_EVIDENCE_RE.search(text))
+def _is_publisher_masthead(paragraph: Any, page_index: int) -> bool:
+    """A journal banner combines catalogue, publication name and homepage."""
+    if page_index != 0:
+        return False
+    text = " ".join((getattr(paragraph, "unicode", "") or "").split()).lower()
     return (
-        page_index == 0
-        and has_email_evidence
-        and verbatim_output_allowed(text)
+        len(text) < 450 and text.startswith("contents lists available at ")
+        and "journal homepage" in text and ("www." in text or "http" in text)
     )
+
+
+def _is_first_page_author_block(paragraph: Any, page_index: int) -> bool:
+    if page_index != 0:
+        return False
+    text = getattr(paragraph, "unicode", "") or ""
+    if _EMAIL_EVIDENCE_RE.search(text):
+        if re.match(r"^[\s*∗†‡]*corresponding authors?\.\s+e-?mail addresses?:", text, re.I):
+            tail = _URL_EMAIL_DOMAIN_RE.sub(" ", text.split(":", 1)[-1])
+            if not re.search(r"\b[a-z]{3,}\b", tail):
+                return True
+        return verbatim_output_allowed(text)
+
+    # Some proceedings group the byline and an affiliation into one paragraph
+    # with no email. Require both signals and reject prose anywhere in the block.
+    label = _normalized_layout_label(_paragraph_layout_label(paragraph))
+    if label not in {"text", "plain_text", "paragraph", "body", "body_text", "author", "authors"}:
+        return False
+    plain = _PLACEHOLDER_TOKEN_RE.sub(" ", text).strip()
+    affiliation = _AFFILIATION_RE.search(plain)
+    if not affiliation or len(plain) > 720 or re.search(r"[!?;:]|[a-z]\.(?:\s|$)", plain):
+        return False
+    if any(word not in _BYLINE_JOINERS for word in _ordinary_english_words(plain)):
+        return False
+    # Some journals separate the name line from a list of keyed affiliations.
+    if (re.match(r"^[a-z0-9]\s+[A-Z]", plain)
+            and len(_AFFILIATION_RE.findall(plain)) >= 2
+            and re.search(r",\s*[A-Z][a-z]+\s+[a-z0-9]\s+[A-Z]", plain)):
+        return True
+    names = re.split(r"\s*(?:,|\band\b|&)\s*", plain[:affiliation.start()])
+    if len(names) < 2:
+        return False
+    for name in names[:2]:
+        parts = re.findall(r"[^\W\d_]+", name)
+        if not 2 <= len(parts) <= 6 or sum(part[0].isupper() for part in parts) < 2:
+            return False
+    return True
 
 
 def _source_english_residue_ratio(source: str, translated: str) -> float:
@@ -1994,6 +2163,22 @@ def validate_translation_output(
         return {"usable": False, "reason": "模型返回空译文，已进入合并补译。", "checks": checks}
 
     output = str(translated)
+    # The preceding item cannot recover a name if the second half of a split
+    # sentence is silently shortened to a full stop by the translator.
+    continuation = re.search(
+        r"(?:^\s*|\b(?=(?:of|for|on|in|by|with) [\w‐‑–-]+\.\s*$))"
+        r"(?:of|for|on|in|by|with)\s+([A-Z][A-Z0-9]+(?:[-‐‑–][A-Z0-9]{2,})+)\s*[.,;:]",
+        source,
+    )
+    if continuation:
+        def plain_name(text: str) -> str:
+            plain = re.sub(r"</?style\b[^>]*>", "", text, flags=re.I)
+            return re.sub(r"\s*[-‐‑–]\s*", "-", unicodedata.normalize("NFKC", plain))
+
+        name = re.escape(plain_name(continuation[1]))
+        if not re.search(rf"(?<![A-Za-z0-9]){name}(?![A-Za-z0-9])", plain_name(output)):
+            checks["missing_continuation_identifier"] = True
+            return {"usable": False, "reason": "跨页续句遗漏技术名称，已进入合并补译。", "checks": checks}
     identical = " ".join(output.split()) == " ".join(source.split())
     # A term, abbreviation or identifier may legitimately come back unchanged
     # even from a must-translate label ("Adaboost", "F1", "http"); it keeps the
@@ -2154,7 +2339,15 @@ def validate_translation_output(
     # Placeholder checks above still ran.
     if not _is_fragment_item(item) and not label_like:
         try:
-            input_tokens = max(1, int(token_counter(source)))
+            # Letter spacing in a journal heading ("A B S T R A C T") does
+            # not turn a one-word heading into eight words of prose.
+            estimate_source = source
+            if re.fullmatch(r"(?:[A-Z]\s+){4,}[A-Z]", source.strip()):
+                compact = "".join(source.split())
+                if compact in {"ABSTRACT", "KEYWORDS", "ARTICLEINFO", "INTRODUCTION",
+                               "METHODS", "RESULTS", "DISCUSSION", "CONCLUSION", "CONCLUSIONS"}:
+                    estimate_source = compact
+            input_tokens = max(1, int(token_counter(estimate_source)))
             output_tokens = max(0, int(token_counter(output)))
             ratio = output_tokens / input_tokens
             checks["length_ratio"] = ratio
@@ -2819,6 +3012,10 @@ def _paragraph_is_marginal_or_stamp(paragraph: Any, page: Any) -> bool:
     # "We searched IEEE Xplore…" near a page edge is still body text.
     if edge_text and len(text) <= 280 and _EDGE_STAMP_PHRASE_RE.search(text):
         return True
+    # 会议信息页脚常把引文、版权和两种出版标识放在同一段，长度超过短页脚。
+    if edge_text and label == "abandon" and re.search(r"©|\ball rights reserved\b", text, re.I):
+        return bool(re.search(r"\bdoi\s*:\s*10\.", text, re.I)
+                    and re.search(r"\bisbn(?:-1[03])?\s*:?\s*[\d-]{10,}", text, re.I))
     return False
 
 
@@ -2849,84 +3046,6 @@ def _source_body_font_size(paragraph: Any) -> float | None:
             if value is not None and math.isfinite(float(value)) and float(value) > 0:
                 sizes[float(value)] += 1
     return sizes.most_common(1)[0][0] if sizes else None
-
-
-def _body_author_year_entry(entry: str) -> bool:
-    """辨认一条作者－年份引文；正文与引文共享的括号、数字本身不足以判定。"""
-    year = r"(?:19|20)\d{2}[a-z]?"
-    match = re.fullmatch(rf"(.+?)(?:\s*[,，]\s*|\s+){year}(?:\s*[,，、/]\s*{year})*",
-                         entry.strip())
-    if not match:
-        return False
-    authors = re.sub(r"(?:\s+et\s+al\.?|\s*等)$", "", match[1])
-    names = re.split(r"\s*(?:[,，、]\s*(?:and\b|&)?|\band\b|[&与和及])\s*", authors)
-    for name in names:
-        if re.fullmatch(r"[\u3400-\u9fff]{2,4}", name):
-            continue
-        words = name.split()
-        if not words or not words[-1][0].isupper():
-            return False
-        for word in words:
-            if word in {"de", "del", "der", "van", "von", "da", "di", "la"}:
-                continue
-            if not word[0].isupper() or not all(c.isalpha() or c in ".'’-" for c in word):
-                return False
-    return True
-
-
-def _body_atom_lookahead(units: list[Any], width: float) -> dict[int, float]:
-    """返回短单元内当前位置之后的宽度；长字符串只在原有分隔符处断开。"""
-    text = "".join(value if len(value := unit.try_get_unicode() or "") == 1 else "\ufffc"
-                   for unit in units)
-    pattern = re.compile(
-        r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\u3400-\u9fff，。；（）]+|"
-        r"(?:图|表|式)\s*[（(]?\d+[）)]?|[A-Za-z_][A-Za-z0-9_\-]*"
-    )
-    citations = (m for m in re.finditer(r"[（(]([^()（）]+)[）)]", text)
-                 if all(_body_author_year_entry(entry) for entry in re.split(r"[;；]", m[1])))
-    spans = []
-    for match in itertools.chain(pattern.finditer(text), citations):
-        start, end = match.span()
-        # 右括号及句末标点随前一单元移动，不使用超出栏界的悬挂标点。
-        while end < len(text) and text[end] in "，。！？；：、,.!?;:）)]】》”’":
-            end += 1
-        parts = [(start, end)]
-        if sum(unit.width for unit in units[start:end]) > width:
-            parts = []
-            cursor = start
-            # 并列引文先在条目间断行；只有长 URL/标识符再使用其他已有分隔符。
-            separators = r"[;；]" if text[start] in "（(" else r"[/?.&#=_\-;；]"
-            for separator in re.finditer(separators, text[start:end]):
-                stop = start + separator.end()
-                parts.append((cursor, stop))
-                cursor = stop
-            if cursor < end:
-                parts.append((cursor, end))
-        spans.extend(parts)
-    for match in re.finditer(r"[^\s，。！？；：、,.!?;:）)\]】》”’][，。！？；：、,.!?;:）)\]】》”’]+", text):
-        spans.append(match.span())
-    # 各条规则约束同一组断点。例如开括号后的标识符和紧随其后的闭标点
-    # 都属于下一次可断行之前的宽度，不能分别测量后仅取最大值。
-    joined = set()
-    for start, end in spans:
-        joined.update(range(start, end - 1))
-    for i, unit in enumerate(units[:-1]):
-        if unit.is_cannot_appear_in_line_end_punctuation:
-            joined.add(i)
-            while i + 1 < len(units) - 1 and units[i + 1].is_space:
-                i += 1
-                joined.add(i)
-    lookahead: dict[int, float] = {}
-    remaining = 0.0
-    for i in range(len(units) - 1, -1, -1):
-        unit = units[i]
-        if i not in joined:
-            remaining = 0.0
-        lookahead[id(unit)] = remaining
-        remaining += unit.width
-        if i in joined and remaining > width:
-            raise ValueError("短单元超过栏宽，排版待确认")
-    return lookahead
 
 
 def _has_cut_off_json_prefix(text: str, error: json.JSONDecodeError) -> bool:
@@ -3045,6 +3164,36 @@ def _align_json_items(
     return aligned
 
 
+def _recover_json_rows(text: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Quarantine bad JSON strings in an otherwise complete ordered array.
+
+    A single invalid escape used to discard every other paragraph. Do not
+    infer content or IDs. Require a one-to-one, ordered frame for every row
+    (including broken rows) and decode each accepted object strictly.
+    """
+    if not text.startswith("[") or not text.endswith("]"):
+        return []
+    body = text[1:-1].strip().removesuffix(",").rstrip()
+    rows = re.split(r'(?<=\})\s*,\s*(?=\{\s*"id"\s*:)', body)
+    if len(rows) != len(items) or len(re.findall(r'"id"\s*:', body)) != len(rows):
+        return []
+    result = []
+    seen = set()
+    for row, item in zip(rows, items):
+        head = re.match(r'^\{\s*"id"\s*:\s*("?)(\d+)\1\s*,\s*"output"\s*:\s*"', row)
+        if not head or not row.endswith("}") or head[2] != str(item.get("id")) or head[2] in seen:
+            return []
+        seen.add(head[2])
+        try:
+            pairs = json.loads(row, object_pairs_hook=list)
+        except json.JSONDecodeError:
+            continue
+        if len(pairs) != 2 or pairs[1][0] != "output" or not isinstance(pairs[1][1], str):
+            return []
+        result.append(dict(pairs))
+    return result
+
+
 def _parse_json_array_prefix(text: str) -> tuple[list[Any], bool, bool]:
     """Parse complete values from the start of an array, even if its tail was cut off."""
     prefix = text.strip()
@@ -3100,7 +3249,8 @@ def snapshot_paragraph_state(
 
 
 def classify_paragraphs(
-    document: Any, original: dict[int, tuple[Any, Any]], api_key: str = ""
+    document: Any, original: dict[int, tuple[Any, Any]], api_key: str = "",
+    *, output_checks: bool = False,
 ) -> list[dict[str, Any]]:
     """Whether each paragraph ended with model output written back.
 
@@ -3116,16 +3266,22 @@ def classify_paragraphs(
             text, composition = original.get(
                 id(paragraph), (paragraph.unicode, paragraph.pdf_paragraph_composition)
             )
-            records.append(
-                {
-                    "page": page_index + 1,
-                    "index": paragraph_index,
-                    "preview": _text_preview(text, api_key)[:60],
-                    "decision": "kept"
-                    if paragraph.pdf_paragraph_composition is composition
-                    else "translated",
-                }
-            )
+            kept = paragraph.pdf_paragraph_composition is composition
+            record = {
+                "page": page_index + 1,
+                "index": paragraph_index,
+                "preview": _text_preview(text, api_key)[:60],
+                "decision": "kept" if kept else "translated",
+            }
+            if output_checks and not kept and isinstance(paragraph.unicode, str):
+                # Verify the PDF text layer against the full translated sequence.
+                # Avoid persisting more document text or any layout coordinates.
+                normalized = unicodedata.normalize("NFKC", paragraph.unicode)
+                han = re.sub(r"[^\u3400-\u4dbf\u4e00-\u9fff]", "", normalized)
+                record["han_count"] = len(han)
+                if han:
+                    record["han_sha256"] = hashlib.sha256(han.encode("utf8")).hexdigest()
+            records.append(record)
     return records
 
 
@@ -3385,6 +3541,9 @@ def translate_json_items_with_splitting(
         parsed, complete_array, cutoff_error = _parse_json_array_prefix(cleaned)
         is_truncated = finish_reason == "length" or cutoff_error
         if not is_truncated:
+            if not complete_array:
+                parsed = _recover_json_rows(cleaned, batch)
+                complete_array = bool(parsed)
             if not complete_array:
                 aligned = _failed_json_items(
                     batch, "模型返回了无效的 JSON，已保留原文。"
@@ -4122,32 +4281,45 @@ def _normalize_cjk_tounicode(data: bytes) -> bytes:
     )
 
 
-def _install_pdf_unicode_patch() -> None:
+def _reproduce_generated_cmaps(doc: Any, resources: Any = None) -> Any:
+    """Repair copy/search text for the generated fonts in mono and split PDFs."""
     from babeldoc.assets.embedding_assets_metadata import FONT_NAMES
-    from babeldoc.format.pdf import high_level
 
-    def reproduce_cmap(doc: Any) -> Any:
-        seen = set()
-        for page in doc:
-            for font in page.get_fonts():
-                name = re.sub(r"^[A-Z]{6}\+", "", font[3])
-                if font[1] != "ttf" or name not in FONT_NAMES or ".ttf" not in font[4]:
-                    continue
-                kind, value = doc.xref_get_key(font[0], "ToUnicode")
-                if kind != "xref":
-                    continue
-                xref = int(value.split()[0])
-                if xref in seen:
-                    continue
-                seen.add(xref)
+    seen = set()
+    replacements = {}
+    for page in doc:
+        for font in page.get_fonts():
+            if font[0] in seen or (resources is not None and font[4] not in resources):
+                continue
+            name = re.sub(r"^[A-Z]{6}\+", "", font[3])
+            if font[1] != "ttf" or name not in FONT_NAMES or ".ttf" not in font[4]:
+                continue
+            seen.add(font[0])
+            kind, value = doc.xref_get_key(font[0], "ToUnicode")
+            if kind != "xref":
+                continue
+            xref = int(value.split()[0])
+            if xref not in replacements:
                 original = doc.xref_stream(xref)
                 normalized = _normalize_cjk_tounicode(original)
+                target = xref
                 if normalized != original:
-                    doc.update_stream(xref, normalized)
-        return doc
+                    if resources is not None:
+                        # A split document may share this map with the source side.
+                        target = doc.get_new_xref()
+                        doc.update_object(target, "<<>>")
+                    doc.update_stream(target, normalized)
+                replacements[xref] = target
+            if replacements[xref] != xref:
+                doc.xref_set_key(font[0], "ToUnicode", f"{replacements[xref]} 0 R")
+    return doc
+
+
+def _install_pdf_unicode_patch() -> None:
+    from babeldoc.format.pdf import high_level
 
     # fix_cmap already saves to a working file before replacing each output PDF.
-    high_level.reproduce_cmap = reproduce_cmap
+    high_level.reproduce_cmap = _reproduce_generated_cmaps
 
 
 def _install_min_request_patches(
@@ -4212,7 +4384,7 @@ def _install_min_request_patches(
     def post_translate_paragraph_with_log(instance: Any, paragraph: Any, *args: Any, **kwargs: Any) -> Any:
         translate_input = args[1] if len(args) > 1 else kwargs.get("translate_input")
         translated_text = args[2] if len(args) > 2 else kwargs.get("translated_text")
-        normalized_text = _normalize_translated_punctuation(translated_text)
+        normalized_text = _normalize_translated_punctuation(translated_text, paragraph)
         if normalized_text != translated_text:
             args = list(args)
             if len(args) > 2:
@@ -4311,7 +4483,7 @@ def _install_min_request_patches(
         pbar = args[2] if len(args) > 2 else None
         try:
             translate_input = accepted["translate_input"]
-            accepted_text = _normalize_translated_punctuation(accepted["text"])
+            accepted_text = _normalize_translated_punctuation(accepted["text"], paragraph)
             outcome, _ = _apply_translation_output(
                 getattr(translate_input, "unicode", None),
                 accepted_text,
@@ -4405,6 +4577,7 @@ def _install_min_request_patches(
             return False
         return not _is_independent_formula_paragraph(paragraph)
 
+    body_layout = _load_helper("ztf_body_layout")
     original_layout_typesetting_units = Typesetting._layout_typesetting_units
 
     @functools.wraps(original_layout_typesetting_units)
@@ -4427,60 +4600,8 @@ def _install_min_request_patches(
                 paragraph,
                 use_english_line_break,
             )
-        # 记录原生换行器给出的实际笔位。公式的可视框可带横向、纵向偏移。
-        placements = []
-
-        def place(source: Any, x: float, y: float, factor: float) -> Any:
-            placed = source.relocate(x, y, factor)
-            placements.append((y, x, source, placed))
-            return placed
-
-        trial_units = []
-        for source in typesetting_units:
-            trial = copy.copy(source)
-            trial.relocate = functools.partial(place, source)
-            trial_units.append(trial)
-        lookahead = _body_atom_lookahead(trial_units, box.x2 - box.x)
-        previous = instance.__dict__.get("_get_width_before_next_break_point")
-        instance._get_width_before_next_break_point = (
-            lambda suffix, factor: lookahead.get(id(suffix[0]), 0.0) * factor
-            if suffix else 0.0
-        )
-        try:
-            result, fits = original_layout_typesetting_units(
-                instance,
-                trial_units,
-                box,
-                1.0,
-                1.5,
-                paragraph,
-                use_english_line_break,
-            )
-            if not fits:
-                return result, False
-            adjusted = []
-            shift = 0.0
-            ceiling = box.y2
-            gap = float(paragraph.pdf_style.font_size) * 0.5
-            for baseline, row in itertools.groupby(placements, key=lambda p: p[0]):
-                line = list(row)
-                shift = max(shift, max(placed.box.y2 for _, _, _, placed in line) - ceiling)
-                # 始终从源单元定位到最终笔位，曲线和 Form 保留从原路径到页面的矩阵。
-                for _, x, source, placed in line:
-                    adjusted.append(source.relocate(x, baseline - shift, 1.0) if shift else placed)
-                ceiling = min(placed.box.y for _, _, _, placed in line) - shift - gap
-            result = adjusted
-            fits = fits and all(
-                unit.box.x >= box.x - 0.001 and unit.box.x2 <= box.x2 + 0.001
-                and unit.box.y >= box.y - 0.001 and unit.box.y2 <= box.y2 + 0.001
-                for unit in result
-            )
-            return result, fits
-        finally:
-            if previous is None:
-                del instance._get_width_before_next_break_point
-            else:
-                instance._get_width_before_next_break_point = previous
+        spacing = request_state.get("body_line_spacing", {}).get(id(paragraph), 1.5)
+        return body_layout.layout_body(typesetting_units, box, paragraph, spacing)
 
     Typesetting._layout_typesetting_units = layout_with_body_line_spacing
 
@@ -4568,455 +4689,6 @@ def _install_min_request_patches(
                 }
             )
         request_state["body_font_class_summary"] = class_summary
-    def body_expected_unit_count(paragraph: Any) -> int:
-        """计数源组合中的排版单元，缺字不能借重排被掩盖。"""
-        expected_units = 0
-        for composition in paragraph.pdf_paragraph_composition:
-            unicode_run = getattr(composition, "pdf_same_style_unicode_characters", None)
-            if unicode_run is not None:
-                expected_units += len((unicode_run.unicode or "").replace("\n", ""))
-            elif composition.pdf_formula is not None or composition.pdf_character is not None:
-                expected_units += 1
-            else:
-                for owner in (composition.pdf_line, composition.pdf_same_style_characters):
-                    expected_units += len(getattr(owner, "pdf_character", ()) or ())
-        return expected_units
-
-    def prelayout_body_columns(instance: Any, entries: list[tuple[Any, Any, Any]], source_boxes: dict[int, Any]) -> None:
-        """在页内同栏硬边间原字号试排，成功整组落地；不足只登记实际测量。
-
-        source_boxes 是上游缩框前的段落框。组只包含译文正文与几何唯一归属
-        的页级公式/编号；其他段落、图表和未知页级对象均作不可穿越边界。
-        """
-        if not entries:
-            return
-        page = entries[0][1]
-        bounds = _box_tuple(getattr(getattr(page, "cropbox", None), "box", None))
-        if bounds is None:
-            return
-        from babeldoc.format.pdf.document_il import Box
-
-        bodies = [(p, fonts) for p, _, fonts in entries if _font_policy_body(p)
-                  and id(p) not in request_state.get("body_rendered_compositions", {})]
-        if not bodies:
-            return
-        # 原有段落的横向相交区形成栏；跨栏正文不参与借空间。
-        columns = []
-        for p, fonts in sorted(bodies, key=lambda item: source_boxes[id(item[0])].x):
-            box = source_boxes[id(p)]
-            if box.x2 - box.x > (bounds[2] - bounds[0]) * 0.65:
-                continue
-            column = next((c for c in columns if abs(c[0] - box.x) < 12
-                           and min(c[1], box.x2) > max(c[0], box.x)), None)
-            if column is None:
-                columns.append([box.x, box.x2, [(p, fonts)]])
-            else:
-                column[1] = max(column[1], box.x2)
-                column[2].append((p, fonts))
-
-        def overlaps(a: Any, b: Any) -> bool:
-            return min(a.x2, b.x2) > max(a.x, b.x) and min(a.y2, b.y2) > max(a.y, b.y)
-
-        def contained(box: Any, area: Any) -> bool:
-            return (box is not None and box.x >= area.x - 2 and box.x2 <= area.x2 + 2
-                    and box.y >= area.y - 2 and box.y2 <= area.y2 + 2)
-
-        def shift_object(owner: Any, dy: float) -> Any:
-            # 对独立对象保持全部字段及路径；只平移页面坐标和仿射矩阵的平移项。
-            moved = copy.copy(owner)
-            moved.box = copy.copy(owner.box)
-            moved.box.y += dy
-            moved.box.y2 += dy
-            visual = getattr(owner, "visual_bbox", None)
-            if visual:
-                moved.visual_bbox = copy.copy(visual)
-                moved.visual_bbox.box = copy.copy(visual.box)
-                moved.visual_bbox.box.y += dy
-                moved.visual_bbox.box.y2 += dy
-            if hasattr(moved, "relocation_transform"):
-                transform = list(moved.relocation_transform or [1, 0, 0, 1, 0, 0])
-                transform[5] += dy
-                moved.relocation_transform = transform
-            return moved
-
-        def visible_box(obj: Any) -> Any:
-            return getattr(getattr(obj, "visual_bbox", None), "box", None) or obj.box
-
-        def fixed_curve_box(curve: Any, box: Any) -> Any:
-            # 水平、垂直描边的 IL 框只包住中心线。仅在归属判定后补上法向线宽。
-            horizontal, vertical = box.y == box.y2, box.x == box.x2
-            if horizontal == vertical or not curve.stroke_path:
-                return box
-            from pymupdf import Matrix
-
-            state = str(getattr(curve.graphic_state, "passthrough_per_char_instruction", "") or "")
-            widths = re.findall(r"(?<!\S)(\+?(?:\d+(?:\.\d*)?|\.\d+))\s+w(?=\s|$)", state)
-            half_width = float(widths[-1]) / 2 if widths else 0.5
-            identity = (1, 0, 0, 1, 0, 0)
-            matrix = Matrix(*(curve.ctm or identity)) * Matrix(*(curve.relocation_transform or identity))
-            # 0 w 是设备发丝线，保留中心线与实际文字相交的检测。
-            if horizontal:
-                dy = max(math.ulp(box.y), half_width * math.hypot(matrix.b, matrix.d))
-                return Box(box.x, box.y - dy, box.x2, box.y2 + dy)
-            dx = max(math.ulp(box.x), half_width * math.hypot(matrix.a, matrix.c))
-            return Box(box.x - dx, box.y, box.x2 + dx, box.y2)
-
-        source_fonts = {f.font_id: f for f in page.pdf_font}
-        def occupied_box(obj: Any) -> Any:
-            box = visible_box(obj)
-            style = getattr(obj, "pdf_style", None)
-            font = source_fonts.get(style.font_id) if style else None
-            if font and font.ascent is not None and font.descent is not None:
-                size = style.font_size / 1000
-                return Box(box.x, min(box.y, obj.box.y + font.descent * size),
-                           box.x2, max(box.y2, obj.box.y + font.ascent * size))
-            return box
-
-        def envelope(boxes: list[Any]) -> Any:
-            return Box(min(b.x for b in boxes), min(b.y for b in boxes),
-                       max(b.x2 for b in boxes), max(b.y2 for b in boxes))
-
-        def mid_y(box: Any) -> float:
-            return (box.y + box.y2) / 2
-
-        # 在全页只判定一次所有权。可视框来自源字形轮廓，数学大括号的笔位
-        # 可能在检测框外。横线可零高，不能用正面积相交判定它的归属。
-        layouts = [l for l in page.page_layout if _box_tuple(l.box) is not None]
-        equations = []
-        fixed = [l.box for l in layouts if str(l.class_name).lower() in {
-            "figure", "table", "title", "caption", "figure_caption", "table_caption"}]
-        vertical_strokes = []
-        for l in layouts:
-            if l.class_name != "isolate_formula":
-                continue
-            captions = [c for c in layouts if c.class_name == "formula_caption"
-                        and c.box.x >= l.box.x2 and min(l.box.y2, c.box.y2) > max(l.box.y, c.box.y)
-                        and any(left < l.box.x2 and right > l.box.x and c.box.x2 <= right + 12
-                                for left, right, _ in columns)]
-            # 同一水平带两栏都可能有公式，另一栏的编号不能归入本栏。
-            local = [c for c in captions if not any(l.box.x2 <= left < c.box.x for left, _, _ in columns)]
-            if local:
-                captions = local
-            regions = [l, *captions]
-            region = envelope([r.box for r in regions])
-            intersected_columns = sum(min(right, region.x2) > max(left, region.x)
-                                      for left, right, _ in columns)
-            equations.append({"region": region, "layouts": regions, "objects": [],
-                              "movable": len(captions) == 1 and (l.conf or 0) >= 0.5
-                              and intersected_columns == 1})
-        for attr in ("pdf_character", "pdf_curve", "pdf_form", "pdf_figure"):
-            for index, obj in enumerate(getattr(page, attr, ())):
-                if obj.box is None:
-                    continue
-                if attr == "pdf_character" and (obj.char_unicode or "").isspace():
-                    continue
-                box = visible_box(obj)
-                candidates = [e for e in equations if min(e["region"].x2, box.x2) >= max(e["region"].x, box.x)
-                              and min(e["region"].y2, box.y2) >= max(e["region"].y, box.y)]
-                if len(candidates) == 1 and attr != "pdf_figure" and any(
-                    contained(box, l.box) for l in candidates[0]["layouts"]
-                ):
-                    candidates[0]["objects"].append((attr, index, obj))
-                else:
-                    barrier = fixed_curve_box(obj, box) if attr == "pdf_curve" else box
-                    fixed.append(barrier)
-                    if barrier is not box and box.x == box.x2:
-                        vertical_strokes.append((box.x, barrier))
-                    for e in candidates:
-                        e["movable"] = False
-        movable = []
-        for e in equations:
-            boxes = [visible_box(obj) for _, _, obj in e["objects"]]
-            occupied = [occupied_box(obj) for _, _, obj in e["objects"]]
-            if e["movable"] and boxes and all(
-                any(contained(box, l.box) for box in boxes) for l in e["layouts"]
-            ):
-                e["box"] = envelope(occupied)
-                movable.append(e)
-            else:
-                fixed.append(envelope([e["region"], *boxes]))
-
-        from pymupdf import mupdf
-        identity = mupdf.FzMatrix(1, 0, 0, 1, 0, 0)
-        no_stroke = mupdf.FzStrokeState(None)
-
-        @functools.lru_cache(maxsize=4096)
-        def glyph_bounds(font: Any, char: str) -> Any:
-            # 此版本的 Font.glyph_bbox 对部分嵌入字体返回整套字体的外框。
-            outline = mupdf.fz_outline_glyph(font.this, font.has_glyph(ord(char)), identity)
-            return mupdf.fz_bound_path(outline, no_stroke, identity)
-
-        def ink_boxes(placed: list[Any], text_metrics: bool = True) -> list[Any]:
-            boxes = []
-            for u in placed:
-                if u.is_space:
-                    continue
-                if u.unicode:
-                    glyph = glyph_bounds(u.font, u.unicode)
-                    s = u.font_size
-                    bottom = min(glyph.y0, u.font.descender) if text_metrics else glyph.y0
-                    top = max(glyph.y1, u.font.ascender) if text_metrics else glyph.y1
-                    boxes.append(Box(u.x + glyph.x0 * s, u.y + bottom * s,
-                                     u.x + glyph.x1 * s, u.y + top * s))
-                else:
-                    chars, curves, forms = u.render()
-                    boxes.extend((occupied_box(obj) if text_metrics else visible_box(obj))
-                                 for obj in [*chars, *curves, *forms]
-                                 if obj.box and not (getattr(obj, "char_unicode", "") or "").isspace())
-            return boxes
-
-        from typing import NamedTuple
-
-        class BodyMeasure(NamedTuple):
-            height: float
-            above: float
-            below: float
-            overflow: float
-            ink: list[Any]
-
-        def measure(p: Any, units: list[Any], right: float) -> BodyMeasure:
-            # 先在整栏宽度下完整换行，再用原排版器找可接受的底线。
-            b = source_boxes[id(p)]
-            generous = Box(b.x, b.y2 - 16384.0, right, b.y2)
-            def trial(height: float) -> tuple[list[Any], bool]:
-                return instance._layout_typesetting_units(
-                    units, Box(b.x, b.y2 - height, right, b.y2), 1.0, 1.5, p)
-            placed, fits = trial(generous.y2 - generous.y)
-            horizontal = max((max(b.x - u.box.x, u.box.x2 - right) for u in placed), default=0.0)
-            if not fits or not placed:
-                shortage = max(horizontal, max(u.width for u in units) - (right - b.x))
-                return BodyMeasure(0.0, 0.0, 0.0, max(0.0, shortage), [])
-            occupied = ink_boxes(placed)
-            if not occupied:
-                return BodyMeasure(0.0, 0.0, 0.0, 0.0, [])
-            ink = envelope(occupied)
-            height = b.y2 - min(u.box.y for u in placed) + 0.01
-            if not trial(height)[1]:
-                low = height
-                high = generous.y2 - generous.y
-                while high - low > 0.01:
-                    middle = (high + low) / 2
-                    if trial(middle)[1]:
-                        high = middle
-                    else:
-                        low = middle
-                height = high
-            return BodyMeasure(height, max(0.0, ink.y2 - b.y2), b.y2 - ink.y, 0.0, ink_boxes(placed, False))
-
-        def plan(items: list[Any], measurements: dict, top: float, floor: float,
-                 minimum_gap: float, keep_equations: bool, spacing: float,
-                 preserve_body_gaps: bool = False) -> tuple[list, float]:
-            # 从下向上求必须预留的高度，再从上向下选择最接近源位置的可行顶线。
-            # spacing=1 保留全部源间距，0 仅保留最小间距。
-            gaps = []
-            for (a, first), (b, second) in itertools.pairwise(items):
-                body_pair = not isinstance(first, dict) and not isinstance(second, dict)
-                fraction = 1.0 if preserve_body_gaps and body_pair else spacing
-                gaps.append(minimum_gap + fraction * max(0.0, a.y - b.y2 - minimum_gap))
-            gaps.append(0.0)
-            limits = []
-            needed = floor
-            for (box, owner), gap in reversed(list(zip(items, gaps))):
-                height = (box.y2 - box.y if isinstance(owner, dict) else
-                          measurements[id(owner)].above + measurements[id(owner)].below)
-                needed += height + gap
-                if keep_equations and isinstance(owner, dict):
-                    if needed > box.y2 + 0.001:
-                        return [], needed - box.y2
-                    needed = box.y2
-                limits.append(needed)
-            if needed > top + 0.001:
-                return [], needed - top
-            cursor = top
-            result = []
-            for (box, owner), gap, limit in zip(items, gaps, reversed(limits)):
-                chosen = min(cursor, max(box.y2, limit))
-                if isinstance(owner, dict):
-                    if keep_equations and chosen < box.y2 - 0.001:
-                        return [], box.y2 - chosen
-                    result.append((owner, chosen - box.y2))
-                    cursor = chosen - (box.y2 - box.y) - gap
-                else:
-                    m = measurements[id(owner)]
-                    baseline_top = chosen - m.above
-                    result.append((owner, Box(box.x, baseline_top - m.height, right, baseline_top)))
-                    cursor = baseline_top - m.below - gap
-            return result, 0.0
-
-        for left, right, members in columns:
-            area = Box(left, bounds[1], right, bounds[3])
-            member_ids = {id(p) for p, _ in members}
-            hard = [b for b in fixed if min(b.x2, right) >= max(b.x, left)]
-            hard.extend(source_boxes[id(p)] for p, _, _ in entries
-                        if id(p) not in member_ids and overlaps(source_boxes[id(p)], area))
-            column_equations = [e for e in movable if overlaps(e["box"], area)]
-            units_by_id = {}
-            for p, fonts in members:
-                units = instance.create_typesetting_units(p, fonts)
-                if not units or len(units) != body_expected_unit_count(p) or all(u.can_passthrough for u in units):
-                    hard.append(source_boxes[id(p)])
-                else:
-                    units_by_id[id(p)] = units
-            # 贴栏竖线的描边可以伸进栏内空白。只有横向覆盖正文墨迹或公式时，
-            # 才用它的端点分隔整栏；最终位置仍须通过全部硬障碍的碰撞检查。
-            edge_ids = {id(h) for x, h in vertical_strokes
-                        if h.x <= right and h.x2 >= left and not left < x < right}
-            column_measures = {}
-            dividers = hard
-            if edge_ids:
-                column_measures = {id(p): measure(p, units_by_id[id(p)], right)
-                                   for p, _ in members if id(p) in units_by_id}
-                occupied = [e["box"] for e in column_equations]
-                occupied.extend(i for m in column_measures.values() for i in m.ink)
-                dividers = [h for h in hard if id(h) not in edge_ids
-                            or any(min(h.x2, i.x2) > max(h.x, i.x) for i in occupied)]
-            def segment(b: Any, dividers: list = dividers) -> tuple[float, float]:
-                center = mid_y(b)
-                return (min([bounds[3], *[h.y for h in dividers if mid_y(h) >= center]]),
-                        max([bounds[1] + (bounds[3] - bounds[1]) * 0.05,
-                             *[h.y2 for h in dividers if mid_y(h) < center]]))
-            segments = {}
-            for p, fonts in members:
-                if id(p) in units_by_id:
-                    segments.setdefault(segment(source_boxes[id(p)]), []).append((p, fonts))
-            for (upper, lower), group in segments.items():
-                group.sort(key=lambda item: -mid_y(source_boxes[id(item[0])]))
-                equations = [e for e in column_equations if segment(e["box"]) == (upper, lower)]
-                obstacles = [*hard, *[e["box"] for e in column_equations]]
-                initial_fits = True
-                for p, _ in group:
-                    placed, fits = instance._layout_typesetting_units(units_by_id[id(p)], p.box, 1.0, 1.5, p)
-                    if not fits:
-                        initial_fits = False
-                        break
-                    ink = ink_boxes(placed)
-                    if any(overlaps(b, obstacle) for b in ink for obstacle in obstacles):
-                        initial_fits = False
-                        break
-                    obstacles.extend(ink)
-                if initial_fits:
-                    continue
-                items = [(source_boxes[id(p)], p) for p, _ in group]
-                items.extend((e["box"], e) for e in equations)
-                items.sort(key=lambda item: -mid_y(item[0]))
-                gap = min(float(p.pdf_style.font_size) for p, _ in group) * 0.25
-                top = items[0][0].y2 if upper == bounds[3] else upper - 0.02
-                floor = lower + 0.02
-                measurements = {id(p): column_measures.get(id(p)) or measure(p, units_by_id[id(p)], right)
-                                for p, _ in group}
-                # 首末段靠固定障碍的一侧只计与其水平相交的墨迹。短行旁边的
-                # 小对象、检测框里的空白及字体上下行留量均不占用整行。
-                relaxed_top, relaxed_floor = top, floor
-                for index, edge, is_upper in ((0, upper, True), (-1, lower, False)):
-                    b, owner = items[index]
-                    if isinstance(owner, dict) or edge in (bounds[1], bounds[3]):
-                        continue
-                    m = measurements[id(owner)]
-                    barriers = [h for h in hard if (h.y if is_upper else h.y2) == edge]
-                    facing = [i for i in m.ink if any(min(i.x2, h.x2) > max(i.x, h.x)
-                                                    for h in barriers)]
-                    if facing and is_upper:
-                        relaxed_top += max(0.0, m.above - max(0.0, max(i.y2 - b.y2 for i in facing)))
-                    elif facing:
-                        relaxed_floor -= max(0.0, m.below - max(b.y2 - i.y for i in facing))
-                horizontal = max(v.overflow for v in measurements.values())
-                planned = []
-                spaces = ((True, top, floor), (False, top, floor),
-                          (True, relaxed_top, relaxed_floor), (False, relaxed_top, relaxed_floor))
-                # 先穷尽保留相邻两段原距的方案，包括利用公式两侧的空白。
-                # 同样可保留段距时，优先让公式原位，再比较需要挪动公式的方案。
-                for preserve_body_gaps, (fixed_equations, top, floor) in itertools.product((True, False), spaces):
-                    planned, deficit = plan(items, measurements, top, floor, gap, fixed_equations, 1.0)
-                    if planned:
-                        break
-                    tightened = functools.partial(plan, items, measurements, top, floor, 0.25,
-                                                  fixed_equations, preserve_body_gaps=preserve_body_gaps)
-                    planned, deficit = tightened(0.0)
-                    if planned:
-                        low, high = 0.0, 1.0
-                        for _ in range(10):
-                            middle = (low + high) / 2
-                            trial, _ = tightened(middle)
-                            if trial:
-                                low, planned = middle, trial
-                            else:
-                                high = middle
-                        break
-                if deficit > 0 or horizontal > 0:
-                    # 组无解时不移动任何对象；所有正文一起回到源版，避免混排覆盖。
-                    request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
-                    first = group[0][0]
-                    emitted = request_state.setdefault("body_column_overflow_ids", set())
-                    if id(first) not in emitted:
-                        region = Box(left, floor, right, top)
-                        position = request_state.get("paragraph_positions", {}).get(id(first), (page.page_number, 0))
-                        record = {"event": "body_layout_overflow", "reason": "insufficient_column_space",
-                                  "page": int(position[0]) + 1, "paragraph": int(position[1]) + 1,
-                                  "region": _il_box_to_text_box(region, page),
-                                  "overflow_pt": round(horizontal or deficit, 3),
-                                  "axis": "horizontal" if horizontal else "vertical"}
-                        if math.isfinite(record["overflow_pt"]) and record["overflow_pt"] > 0:
-                            logging.getLogger("ztf_body_layout").warning(json.dumps(record, ensure_ascii=False))
-                            emitted.add(id(first))
-                    continue
-                # 最终框再试排，全部成立后一次性提交，字形生成仍由原正文入口负责。
-                prepared = {}
-                from babeldoc.format.pdf.document_il import PdfParagraphComposition
-                # 按最终提交位置独立检查所有硬边、相邻公式和之前落定的段。
-                moving = {id(e) for e in equations}
-                barriers = [*hard, *[e["box"] for e in column_equations if id(e) not in moving]]
-                for owner, target in planned:
-                    if isinstance(owner, dict):
-                        box = owner["box"]
-                        barriers.append(Box(box.x, box.y + target, box.x2, box.y2 + target))
-                for owner, target in planned:
-                    if not isinstance(owner, dict):
-                        units = units_by_id[id(owner)]
-                        placed, fits = instance._layout_typesetting_units(units, target, 1.0, 1.5, owner)
-                        complete = sum(not u.is_space for u in placed) == sum(not u.is_space for u in units)
-                        ink = ink_boxes(placed, False)
-                        if not fits or not complete or any(overlaps(i, h) for i in ink for h in barriers):
-                            break
-                        prepared[id(owner)] = placed
-                        barriers.extend(ink)
-                if len(prepared) != len(group):
-                    request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
-                    position = request_state.get("paragraph_positions", {}).get(id(owner), (page.page_number, 0))
-                    _write_job_log(request_state, {"event": "body_column_preflight_failed",
-                        "reason": "最终试排单元不完整或墨迹侵入相邻对象", "count": len(group),
-                        "page": position[0] + 1, "paragraph": position[1] + 1,
-                        "region": _il_box_to_text_box(target, page)}, api_key)
-                    continue
-                moved_objects = []
-                rendered_groups = {}
-                try:
-                    for p, _ in group:
-                        compositions, curves, forms = [], [], []
-                        for unit in prepared[id(p)]:
-                            chars, unit_curves, unit_forms = unit.render()
-                            compositions.extend(PdfParagraphComposition(pdf_character=c) for c in chars)
-                            curves.extend(unit_curves)
-                            forms.extend(unit_forms)
-                        rendered_groups[id(p)] = (compositions, curves, forms)
-                    for owner, target in planned:
-                        if isinstance(owner, dict):
-                            for attr, index, obj in owner["objects"]:
-                                moved_objects.append((attr, index, shift_object(obj, target)))
-                except (ValueError, TypeError, AttributeError) as error:
-                    request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
-                    _write_job_log(request_state, {"event": "body_column_preflight_failed",
-                        "reason": _bounded_log_reason(str(error), api_key), "count": len(group)}, api_key)
-                    continue
-                request_state.setdefault("body_prelaid_compositions", {}).update(rendered_groups)
-                for owner, target in planned:
-                    if isinstance(owner, dict):
-                        for layout in owner["layouts"]:
-                            layout.box.y += target
-                            layout.box.y2 += target
-                    else:
-                        owner.box = target
-                for attr, index, moved in moved_objects:
-                    getattr(page, attr)[index] = moved
 
     def typesetting_document_two_phase(instance: Any, document: Any) -> None:
         """BabelDOC's render_page shrinks paragraph boxes to resolve overlaps and
@@ -5025,6 +4697,11 @@ def _install_min_request_patches(
         rendering deferred, fix the body scales on the final boxes, then render."""
 
         def run(pbar: Any) -> None:
+            translated_ids = request_state.get("translated_paragraph_ids", set())
+            for owner in document.page:
+                for paragraph in owner.pdf_paragraph:
+                    if id(paragraph) in translated_ids:
+                        body_layout.clean_citation_boundaries(paragraph)
             instance.preprocess_document(document, pbar)
             deferred_by_page: list[list[tuple[Any, Any, Any]]] = []
             source_boxes = {id(p): copy.deepcopy(p.box) for page in document.page
@@ -5047,9 +4724,37 @@ def _install_min_request_patches(
             )
             for page_entries in deferred_by_page:
                 instance.translation_config.raise_if_cancelled()
-                prelayout_body_columns(instance, page_entries, source_boxes)
-                for paragraph, page, fonts in page_entries:
-                    instance.render_paragraph(paragraph, page, fonts)
+                if page_entries:
+                    page = page_entries[0][1]
+                    translated = request_state.get("translated_paragraph_ids", set())
+                    breaks = body_layout.detached_breaks(page, source_text_by_id, translated)
+                    marks = body_layout.vector_separators(
+                        page, request_state.get("document_paragraph_snapshots", {}),
+                        [p for p, _, _ in page_entries if _font_policy_body(p)],
+                    )
+                    request_state.update(detached_breaks=breaks, vector_separators=marks)
+                    body_layout.prelayout_body_columns(
+                        instance, page_entries, source_boxes, request_state, eligible=_font_policy_body,
+                        box_tuple=_box_tuple, text_box=_il_box_to_text_box,
+                        report=lambda item: _write_job_log(request_state, item, api_key),
+                    )
+                    for paragraph, _, fonts in page_entries:
+                        if id(paragraph) in translated:
+                            body_layout.expand_heading(page, paragraph, source_boxes)
+                        instance.render_paragraph(paragraph, page, fonts)
+                        if id(paragraph) in translated:
+                            body_layout.center_headline(
+                                page, paragraph, source_boxes.get(id(paragraph)),
+                                source_text_by_id.get(id(paragraph), ""),
+                            )
+                    # 仅在实际写回完成后移除对应源装饰。未译、回退或公式中的标记原样保留。
+                    for paragraph in page.pdf_paragraph:
+                        if id(paragraph) in breaks and all(i in translated for i in breaks[id(paragraph)]):
+                            paragraph.pdf_paragraph_composition = []
+                            paragraph.unicode = ""
+                    if marks:
+                        page.pdf_curve[:] = [curve for curve in page.pdf_curve
+                                              if marks.get(id(curve)) not in translated]
                 if pbar is not None:
                     pbar.advance()
 
@@ -5081,6 +4786,14 @@ def _install_min_request_patches(
         combined = request_state.setdefault(
             "link_paragraph_map", {"version": 1, "paragraphs": []}
         )
+        # 只有显式选页、原页序仍在时，才允许链接模块核验未选页并沿用其坐标。
+        config = instance.translation_config
+        ranges = getattr(config, "page_ranges", None)
+        if (ranges and not page_offset and not getattr(config, "only_include_translated_page", False)
+                and _argument_value(sys.argv, "--pages")):
+            combined["page_ranges"] = list(ranges)
+        else:
+            combined.pop("page_ranges", None)
         combined["paragraphs"].extend(link_map["paragraphs"])
         if _split_dual_requested():
             split_layout = request_state.setdefault(
@@ -5186,8 +4899,12 @@ def _install_min_request_patches(
             return None
         if not _font_policy_body(paragraph):
             return original_render_paragraph(instance, paragraph, page, fonts)
+        prepared = request_state.get("body_prelaid_compositions", {}).pop(id(paragraph), None)
+        if prepared is not None:
+            commit_body(instance, paragraph, page, prepared)
+            return None
         reason = "原字号空间不足"
-        expected_units = body_expected_unit_count(paragraph)
+        expected_units = body_layout.body_expected_unit_count(paragraph)
         try:
             units = instance.create_typesetting_units(paragraph, fonts)
             if not units or len(units) != expected_units:
@@ -5237,25 +4954,23 @@ def _install_min_request_patches(
             result = original_render_paragraph(instance, paragraph, page, fonts)
             rendered[id(paragraph)] = paragraph.pdf_paragraph_composition
             return result
-        # unit.render 也先写临时集合，避免其中一个公式失败时留下部分正文。
-        prepared = request_state.get("body_prelaid_compositions", {}).pop(id(paragraph), None)
-        if prepared is not None:
-            compositions, curves, forms = prepared
-        else:
-            compositions, curves, forms = [], [], []
-            from babeldoc.format.pdf.document_il import PdfParagraphComposition
+        from babeldoc.format.pdf.document_il import PdfParagraphComposition
+        compositions, curves, forms = [], [], []
+        for unit in laid_out:
+            chars, unit_curves, unit_forms = unit.render()
+            compositions.extend(PdfParagraphComposition(pdf_character=char) for char in chars)
+            curves.extend(unit_curves)
+            forms.extend(unit_forms)
+        commit_body(instance, paragraph, page, (compositions, curves, forms))
 
-            for unit in laid_out:
-                chars, unit_curves, unit_forms = unit.render()
-                compositions.extend(PdfParagraphComposition(pdf_character=char) for char in chars)
-                curves.extend(unit_curves)
-                forms.extend(unit_forms)
+    def commit_body(instance: Any, paragraph: Any, page: Any, prepared: tuple) -> None:
+        compositions, curves, forms = prepared
         paragraph.pdf_paragraph_composition = compositions
         paragraph.scale = paragraph.optimal_scale = 1.0
         page.pdf_curve.extend(curves)
         page.pdf_form.extend(forms)
         instance._update_paragraph_render_order(paragraph)
-        rendered[id(paragraph)] = paragraph.pdf_paragraph_composition
+        request_state.setdefault("body_rendered_compositions", {})[id(paragraph)] = compositions
 
     Typesetting.render_paragraph = render_body_at_source_size
 
@@ -5267,6 +4982,22 @@ def _install_min_request_patches(
     openai.OpenAI = openai_without_retries
 
     paragraph_font_maps: dict[int, tuple[Any, Any]] = {}
+    # Apply once before the tracker, request packing and validation see the
+    # input. The same cleaned object must be used by all three stages.
+    original_get_input = ILTranslator.get_translate_input
+
+    @functools.wraps(original_get_input)
+    def prepare_translation_input(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        raw = original_get_input(instance, *args, **kwargs)
+        clean = _style_guards().prune_empty_styles(raw)
+        if clean is not raw:
+            request_state["blank_style_pairs_removed"] = (
+                request_state.get("blank_style_pairs_removed", 0)
+                + len(raw.placeholders) - len(clean.placeholders)
+            )
+        return clean
+
+    ILTranslator.get_translate_input = prepare_translation_input
     original_pre_translate = ILTranslator.pre_translate_paragraph
 
     @functools.wraps(original_pre_translate)
@@ -5385,7 +5116,7 @@ def _install_min_request_patches(
                 else parsed_prompt[0] if parsed_prompt else ""
             )
             prompt_text = (
-                prompt_prefix + json.dumps(batch, ensure_ascii=False, indent=2)
+                prompt_prefix + json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
                 if parsed_prompt
                 else text
             )
@@ -5638,6 +5369,13 @@ def _install_min_request_patches(
                     defer_remaining=defer_unconfirmed_suffix,
                     on_zero_prefix=cap_next_request_after_empty_prefix,
                 )
+                moved = _style_guards().place_continuation_commas(
+                    parsed_prompt[1], outputs, _BODY_TEXT_LAYOUT_LABELS,
+                )
+                if moved:
+                    _write_job_log(request_state, {
+                        "event": "fragment_commas_moved", "count": moved,
+                    }, api_key)
                 group_sizes = {
                     group_id: len(members)
                     for group_id, members in request_state.get(
@@ -6270,7 +6008,10 @@ def _install_min_request_patches(
             "one part (fragment_part) of a sentence split across a column or page break, and "
             "continues_in / continued_from name the other part's id when it is in this "
             "request; translate only this item's own fragment; do not move content between "
-            "items and do not return an empty output. "
+            "items and do not return an empty output. Keep model and dataset identifiers "
+            "even at the start of a continuation. Join the preceding text naturally without "
+            "opening with sentence punctuation. Do not repeat styled figure or table labels "
+            "outside their tags. "
             "Return only a JSON array with one "
             "{id, output} object per input.\n"
             "## Here is the input:\n"
@@ -6385,6 +6126,9 @@ def _install_min_request_patches(
             str(repair_id): str(id(record["paragraph"]))
             for repair_id, record in records_by_repair_id.items()
         }
+        _style_guards().place_continuation_commas(
+            repair_items, repair_validation_outputs, _BODY_TEXT_LAYOUT_LABELS, allow_adjacent=False,
+        )
         repair_group_issues = _fragment_group_output_issues(
             repair_items,
             repair_validation_outputs,
@@ -6945,7 +6689,6 @@ def _install_min_request_patches(
                 )
             )
             pbar = first_args[1] if len(first_args) > 1 else None
-            preprocessed_results: dict[int, Any] = {}
 
             def prepare_paragraph(item: dict[str, Any]) -> Any:
                 paragraph = item["paragraph"]
@@ -6961,6 +6704,7 @@ def _install_min_request_patches(
                     or id(paragraph) in repeated_marginal_ids
                     or _paragraph_is_marginal_or_stamp(paragraph, item["page"])
                     or _is_first_page_author_block(paragraph, item["position"][0])
+                    or _is_publisher_masthead(paragraph, item["position"][0])
                 ):
                     request_state["preserved_paragraph_ids"].add(id(paragraph))
                     if pbar is not None:
@@ -6974,13 +6718,7 @@ def _install_min_request_patches(
                     item["page_font_map"],
                     item["xobj_font_map"],
                 )
-                if (
-                    isinstance(result, (tuple, list))
-                    and result
-                    and result[0] is not None
-                ):
-                    preprocessed_results[id(item["paragraph"])] = result
-                elif pbar is not None:
+                if (not isinstance(result, (tuple, list)) or not result or result[0] is None) and pbar is not None:
                     pbar.advance(1)
                 return result
 
@@ -6991,7 +6729,16 @@ def _install_min_request_patches(
                 translator.calc_token_count,
             )
             request_budget.set_planned(len(packed))
-            request_state["preprocessed_results"] = preprocessed_results
+            request_state["preprocessed_results"] = {
+                id(item["paragraph"]): item["prepared_result"] for item in prepared_items
+            }
+            rebalanced = [item for item in prepared_items if item.get("ending_rebalanced")]
+            if rebalanced:
+                for item in rebalanced:
+                    item["tracker"].set_input(item["prepared_result"][0])
+                _write_job_log(request_state, {
+                    "event": "fragment_endings_rebalanced", "pairs": len(rebalanced) // 2,
+                }, api_key)
             request_state["all_prepared_items"] = prepared_items
             request_state["document_paragraph_snapshots"] = {
                 id(item["paragraph"]): (
@@ -7156,7 +6903,10 @@ def _install_min_request_patches(
                 request_state,
                 {
                     "event": "paragraph_classification",
-                    "paragraphs": classify_paragraphs(docs, original_paragraph_state, api_key),
+                    "blank_style_pairs_removed": request_state.get("blank_style_pairs_removed", 0),
+                    "paragraphs": classify_paragraphs(
+                        docs, original_paragraph_state, api_key, output_checks=True
+                    ),
                 },
                 api_key,
             )
@@ -7183,6 +6933,7 @@ def _install_min_request_patches(
         _load_helper("ztf_split_variants").install(
             lambda event: _write_job_log(request_state, event, api_key),
             precompute_source=precompute_source,
+            fix_generated_cmaps=_reproduce_generated_cmaps,
         )
 
 
@@ -7268,107 +7019,131 @@ def _postprocess_progress(request_state: dict[str, Any], stage: str,
             pass
 
 
+def _babeldoc_progress(previous: float, upstream: Any) -> float:
+    """上游只知道自己的完成度，余下 35% 留给本地保存和导航。"""
+    try:
+        progress = float(upstream)
+    except (ValueError, TypeError):
+        return previous
+    return max(previous, min(65.0, progress * 0.65)) if math.isfinite(progress) else previous
+
+
 def _postprocess_mono(
     state: dict[str, Any], request_state: dict[str, Any], api_key: str
 ) -> None:
-    """Run mono post-processing on one open document and save at most once."""
+    """合并本地写回。关闭所有文档后才替换成品，保留最后一个完整版本。"""
     output_pdf = str(state.get("result") or "")
     source_pdf = _argument_value(sys.argv, "--files")
     if not output_pdf or not source_pdf or not os.path.isfile(output_pdf):
         return
-    try:
-        import pymupdf
+    import tempfile
+    import pymupdf
 
-        changed = False
-        with pymupdf.open(output_pdf) as output, pymupdf.open(source_pdf) as source:
-            plans = request_state.get("figure_background_plans") or {}
+    name = os.path.basename(output_pdf)
+    plans = request_state.get("figure_background_plans") or {}
+    needs_artwork = bool(plans and not request_state.get("figure_background_skipped"))
+    request_state["mono_postprocess_save_count"] = 0
+    temporary = None
+
+    def warn(message: str) -> None:
+        request_state.setdefault("postprocess_warnings", []).append(message)
+
+    def fail_artwork() -> None:
+        state.update(result="", dual_result="", error_kind="figure_background",
+                     error="图表底图写入失败，无法交付完整 PDF。")
+
+    def clean_punctuation(source, output):
+        stats = _punctuation_helper().clean_duplicate_punctuation_document(output, source)
+        if stats.get("failed"):
+            raise RuntimeError("punctuation_cleanup_failed")
+        return stats
+
+    def restore_labels(source, output):
+        return _figure_text_helper().restore_figure_text_document(source, output)
+
+    try:
+        if needs_artwork and _figure_background_helper().was_injected(output_pdf):
+            needs_artwork = False
+        with contextlib.ExitStack() as stack:
+            output = stack.enter_context(pymupdf.open(output_pdf))
+            source = stack.enter_context(pymupdf.open(source_pdf))
+            pages = len(output)
+            changed = False
             _postprocess_progress(request_state, "恢复图表底图", 66)
-            if (plans and not request_state.get("figure_background_skipped") and
-                    not _figure_background_helper().was_injected(output_pdf)):
+            if needs_artwork:
                 try:
-                    snapshot = output.tobytes()
-                    helper = _figure_background_helper()
-                    inject = getattr(helper, "inject_backgrounds_document", None)
-                    if inject is None:
-                        raise AttributeError("inject_backgrounds_document")
                     page_numbers = _figure_background_source_pages(
-                        source_pdf, request_state.get("figure_background_config"), len(output)
+                        source_pdf, request_state.get("figure_background_config"), pages
                     )
-                    count = inject(output, source, plans, page_numbers=page_numbers)
-                    changed = changed or bool(count)
-                    request_state["figure_background_injected"] = True
+                    count = _figure_background_helper().inject_backgrounds_document(
+                        output, source, plans, page_numbers=page_numbers
+                    )
+                    changed = needs_artwork = bool(count)
                     _write_job_log(request_state, {
                         "event": "figure_background", "injected": int(count),
                         "source_pages": len(page_numbers)}, api_key)
                 except Exception as error:
-                    output.close()
-                    output = pymupdf.open(stream=snapshot, filetype="pdf")
                     _write_job_log(request_state, {
                         "event": "figure_background_error", "stage": "mono",
                         "error": log_safe_error(error, api_key), "count": 1}, api_key)
-                    state["result"] = ""
-                    state["dual_result"] = ""
-                    state["error"] = "图表底图写入失败，无法交付完整 PDF。"
-                    state["error_kind"] = "figure_background"
+                    fail_artwork()
                     return
 
-            _postprocess_progress(request_state, "恢复图内文字", 72)
-            try:
-                snapshot = output.tobytes()
-                helper = _figure_text_helper()
-                restore = getattr(helper, "restore_figure_text_document", None)
-                if restore is None:
-                    raise AttributeError("restore_figure_text_document")
-                stats = restore(source, output)
-                changed = changed or bool(stats.get("changed") or stats.get("restored_labels") or
-                                         stats.get("aligned_labels") or stats.get("removed_fragments"))
-                _write_job_log(request_state, {"event": "figure_text_restore",
-                    "file": os.path.basename(output_pdf), **stats}, api_key)
-            except Exception as error:
-                output.close()
-                output = pymupdf.open(stream=snapshot, filetype="pdf")
-                _write_job_log(request_state, {"event": "figure_text_restore_error",
-                    "file": os.path.basename(output_pdf),
-                    "error": log_safe_error(error, api_key)}, api_key)
-
-            _postprocess_progress(request_state, "清理重复标点", 78)
-            try:
-                snapshot = output.tobytes()
-                helper = _punctuation_helper()
-                clean = getattr(helper, "clean_duplicate_punctuation_document", None)
-                if clean is None:
-                    raise AttributeError("clean_duplicate_punctuation_document")
-                stats = clean(output, source)
-                if stats.get("failed"):
-                    raise RuntimeError("punctuation_cleanup_failed")
-                changed = changed or bool(stats.get("changed") or stats.get("removed"))
-                _write_job_log(request_state, {"event": "punctuation_cleanup",
-                    "file": os.path.basename(output_pdf), **stats}, api_key)
-            except Exception as error:
-                output.close()
-                output = pymupdf.open(stream=snapshot, filetype="pdf")
-                _write_job_log(request_state, {"event": "punctuation_cleanup_error",
-                    "file": os.path.basename(output_pdf),
-                    "error": log_safe_error(error, api_key)}, api_key)
+            for label, number, event, operation in (
+                ("恢复图内文字", 72, "figure_text_restore", restore_labels),
+                ("清理重复标点", 78, "punctuation_cleanup", clean_punctuation),
+            ):
+                _postprocess_progress(request_state, label, number)
+                started = False
+                try:
+                    # 未作变更时，磁盘原件本身就是检查点，避免连续拷贝整本 PDF。
+                    checkpoint = output.tobytes() if changed else None
+                    started = True
+                    stats = operation(source, output)
+                    changed |= any(stats.get(key) for key in (
+                        "changed", "restored_labels", "aligned_labels", "removed_fragments", "removed"
+                    ))
+                    _write_job_log(request_state, {"event": event, "file": name, **stats}, api_key)
+                except Exception as error:
+                    _write_job_log(request_state, {"event": event + "_error", "file": name,
+                        "error": log_safe_error(error, api_key)}, api_key)
+                    warn(f"{label}未完成，已保留此前的完整页面。")
+                    if started:
+                        restored = (pymupdf.open(stream=checkpoint, filetype="pdf")
+                                    if checkpoint is not None else pymupdf.open(output_pdf))
+                        output = stack.enter_context(restored)
 
             if changed:
                 _postprocess_progress(request_state, "保存单语", 80)
-                temporary = output_pdf + ".postprocess.tmp"
-                timing = _load_helper("ztf_timing")
-                timing.call("ztf_babeldoc_runner.mono_postprocess.save",
-                             output.save, temporary, garbage=3, deflate=True)
-                output.close()
-                os.replace(temporary, output_pdf)
-                request_state["mono_postprocess_save_count"] = 1
-            else:
-                request_state["mono_postprocess_save_count"] = 0
-            _write_job_log(request_state, {
-                "event": "mono_postprocess_summary",
-                "save_count": request_state["mono_postprocess_save_count"],
-            }, api_key)
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(output_pdf)),
+                                                 prefix=".ztf-", suffix=".tmp", delete=False) as file:
+                    temporary = file.name
+                _load_helper("ztf_timing").call("ztf_babeldoc_runner.mono_postprocess.save",
+                                               output.save, temporary, garbage=3, deflate=True)
+        if temporary is not None:
+            with pymupdf.open(temporary, filetype="pdf") as check:
+                if not pages or len(check) != pages or check.is_repaired:
+                    raise ValueError("单语 PDF 保存校验失败")
+            os.replace(temporary, output_pdf)
+            temporary = None
+            request_state["mono_postprocess_save_count"] = 1
+            if needs_artwork:
+                request_state["figure_background_injected"] = True
     except Exception as error:
         _write_job_log(request_state, {"event": "mono_postprocess_save_error",
             "error": log_safe_error(error, api_key)}, api_key)
+        if needs_artwork:
+            fail_artwork()
+        else:
+            warn("单语后处理未能保存，已保留排版完成时的 PDF。")
+    finally:
+        if temporary:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+        _write_job_log(request_state, {
+            "event": "mono_postprocess_summary",
+            "save_count": request_state["mono_postprocess_save_count"],
+        }, api_key)
 
 
 def _restore_links_after_layout(
@@ -7428,6 +7203,7 @@ def _restore_links_after_layout(
         {
             "event": "links_restore",
             "source_links": stats.get("source", 0),
+            "empty_continuations": stats.get("empty_continuations", 0),
             "restored": stats.get("restored", 0),
             "unresolved": stats.get("unresolved", 0),
             "unsupported": stats.get("unsupported", 0),
@@ -8082,6 +7858,8 @@ def _finish_degraded_output(
     warning_message = _degraded_output_message(
         failures, translated_paragraphs, count_summary
     )
+    for note in request_state.get("postprocess_warnings", ()):
+        warning_message += "；" + note
     link_message = _link_warning_message(link_stats)
     if link_message:
         warning_message += "；" + link_message
@@ -8133,6 +7911,7 @@ def _finish_degraded_output(
         },
         api_key,
     )
+    _postprocess_progress(request_state, "译本已生成", 100)
     _emit(
         "ZTF_RESULT ",
         _result_payload(
@@ -8254,7 +8033,7 @@ def main() -> int:
                                     current: int = 0, total: int = 0) -> None:
         """Push a local stage update; no network request is made for progress."""
         state["stage"] = stage
-        state["overall"] = max(int(state.get("overall") or 0), int(overall))
+        state["overall"] = max(state.get("overall") or 0, overall)
         state["current"] = current
         state["total"] = total
         _emit(
@@ -8312,7 +8091,7 @@ def main() -> int:
             def handle_event(event: dict[str, Any]) -> None:
                 event_type = event.get("type")
                 if event_type in ("progress_start", "progress_update", "progress_end"):
-                    state["overall"] = event.get("overall_progress", 0)
+                    state["overall"] = _babeldoc_progress(state["overall"], event.get("overall_progress"))
                     state["stage"] = event.get("stage", "正在翻译")
                     state["current"] = event.get("stage_current", 0)
                     state["total"] = event.get("stage_total", 0)
@@ -8655,7 +8434,7 @@ def main() -> int:
         )
         _cleanup_link_mapping(link_stats)
         _cleanup_link_mapping(dual_link_stats)
-        warning_messages = []
+        warning_messages = list(request_state.get("postprocess_warnings", ()))
         warning_failed = 0
         if decision and decision["kind"] == "warning":
             warning_messages.append(str(decision["message"]))
@@ -8702,6 +8481,7 @@ def main() -> int:
             },
             api_key,
         )
+        _postprocess_progress(request_state, "译本已生成", 100)
         _emit(
             "ZTF_RESULT ",
             _result_payload(

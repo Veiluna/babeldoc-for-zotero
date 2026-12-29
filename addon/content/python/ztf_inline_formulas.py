@@ -11,8 +11,11 @@ import json
 import logging
 import math
 import re
+import unicodedata
+from collections import defaultdict
 
 _LETTER = re.compile(r"[A-Za-z\u0370-\u03ff]")
+_MATH_LETTER = re.compile(r"[\U0001D400-\U0001D7CB]")
 _SCRIPT = frozenset("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ")
 _OPERATORS = frozenset("+-−±∓=≠≈≃≡<>≤≥×÷·⋅*/∈∉⊂⊆∪∩⊗⊕→")
 _BRACKETS = {"(": ")", "[": "]", "{": "}"}
@@ -285,9 +288,83 @@ def _recover_prose_characters(finder, page, paragraphs, source_chars, layout_ind
                                "count": len(recovered), "paragraphs": len(set(planned) - set(blocked))}))
 
 
+def _physical_prose_lines(chars):
+    """Refine a fused line only at a line return supported by two text baselines.
+
+    Vertical projection alone can fuse lines when descenders overlap ascenders.
+    Split in source order, before the insertion of artificial spaces. A script,
+    fraction or other raised glyph by itself is never evidence of a new line.
+    """
+    if len(chars) < 9:
+        return [chars]
+
+    def has_words(seq, y, em):
+        count = 0
+        for c in seq:
+            if (abs(c.box.y - y) <= .3 * em and c.formula_layout_id is None
+                    and re.fullmatch(r"[a-zA-Z]", c.char_unicode or "")):
+                count += 1
+                if count >= 4:
+                    return True
+        return False
+
+    cuts = [0]
+    previous = None
+    for i, c in enumerate(chars):
+        if not (c.char_unicode or "").strip():
+            continue
+        left, previous = previous, c
+        if (not left or c.vertical or not c.pdf_style or not left.pdf_style
+                or c.xobj_id != left.xobj_id):
+            continue
+        em = max(c.pdf_style.font_size or 0, left.pdf_style.font_size or 0)
+        if (em <= 0 or left.box.x - c.box.x < 2.5 * em
+                or not .8 * em <= left.box.y - c.box.y <= 2.1 * em):
+            continue
+        if (has_words(chars[max(cuts[-1], i-48):i], left.box.y, em)
+                and has_words(chars[i:i+48], c.box.y, em)):
+            cuts.append(i)
+    if len(cuts) == 1:
+        return [chars]
+    cuts.append(len(chars))
+    return [chars[a:b] for a, b in zip(cuts, cuts[1:])]
+
+
+def _install_line_recovery(finder):
+    original = finder._split_paragraph_into_lines
+    if getattr(original, "_ztf_physical_lines", False):
+        return
+
+    @functools.wraps(original)
+    def split(self, paragraph, formula_font_ids):
+        result = original(self, paragraph, formula_font_ids)
+        if paragraph.layout_label not in _PROSE_LAYOUTS or paragraph.vertical:
+            return result
+        comps = paragraph.pdf_paragraph_composition
+        refined = []
+        for comp in comps:
+            line = comp.pdf_line
+            if not line or not line.pdf_character:
+                refined.append(comp)
+                continue
+            rows = _physical_prose_lines(line.pdf_character)
+            if len(rows) == 1:
+                refined.append(comp)
+            else:
+                refined.extend(self.create_line(row) for row in rows)
+        if len(refined) > len(comps):
+            paragraph.pdf_paragraph_composition = refined
+            self.update_paragraph_data(paragraph)
+        return result
+
+    split._ztf_physical_lines = True
+    finder._split_paragraph_into_lines = split
+
+
 def _install_prose_recovery_patch():
     from babeldoc.format.pdf.document_il.midend.paragraph_finder import ParagraphFinder
 
+    _install_line_recovery(ParagraphFinder)
     original = ParagraphFinder._group_characters_into_paragraphs
     if getattr(original, "_ztf_source_recovery", False):
         return
@@ -345,6 +422,12 @@ def _tokens(chars, scripts):
             index += 1
             while index < len(chars) and scripts[index]:
                 index += 1
+        elif _MATH_LETTER.fullmatch(value) and value.isalpha():
+            # A mathematical italic or bold symbol is one identifier. Recognise
+            # it without normalising the glyph: otherwise a partial native
+            # formula such as "𝑤=0" leaves ".9" in the translation input.
+            kind = "word"
+            index += 1
         elif _LETTER.fullmatch(value):
             kind = "word"
             index += 1
@@ -422,6 +505,20 @@ def _complete_inline_atoms(tagged):
             # 多字母标识符只有紧跟上下标时才接受，普通单词始终作为边界。
             if kind == "word" and not (len(text) == 1 or (len(text) <= 3 and has_script)):
                 return None
+            if kind == "word" and 2 <= len(text) <= 3 and has_script:
+                # 英文短词后面的彩色脚注编号不是幂。只有原本是正文、上标为
+                # 阿拉伯数字且独立变色时才保留分界，数学标识符仍整体移动。
+                _, number, first, _ = tokens[index + 1]
+                start = tokens[index][2]
+                base, mark = chars[first - 1], chars[first]
+                def paint(c):
+                    state = getattr(c.pdf_style, "graphic_state", None)
+                    return getattr(state, "passthrough_per_char_instruction", "") or ""
+                if (text.isascii() and text.islower() and re.fullmatch(r"[0-9]{1,2}", number)
+                        and not any(t[1] for t in tagged[start:first])
+                        and mark.box.y > base.box.y and paint(base) != paint(mark)
+                        and re.search(r"(?:^|\s)(?:rg|k)(?:\s|$)", paint(mark))):
+                    return None
             end, operator = index + 1, False
         else:
             return None
@@ -470,12 +567,177 @@ def _complete_inline_atoms(tagged):
     return result
 
 
+def _thin_rule(curve):
+    """只处理零高、单线段描边。带填充的图形或复杂路径继续由上游处理。"""
+    box = curve.box
+    path = curve.pdf_path
+    if (not box or not curve.stroke_path or curve.fill_background
+            or not path or len(path) != 2 or path[0].op != "m" or path[1].op != "l"
+            or not 0.5 < box.x2 - box.x < 64 or box.y2 != box.y):
+        return False
+    return all(p.y is not None and abs(p.y - box.y) < 0.001 for p in path)
+
+
+def _overline_base(chars, line):
+    """横线的两端应贴合一个数学基字的笔位，不能只凭落入公式外框判断。"""
+    base = chars[0]
+    size = base.pdf_style.font_size if base.pdf_style else None
+    if not size or size <= 0 or not base.box or not base.visual_bbox:
+        return False
+    symbol = unicodedata.normalize("NFKC", base.char_unicode or "")
+    if not _LETTER.fullmatch(symbol) or any(
+        not c.pdf_style or not c.pdf_style.font_size or c.pdf_style.font_size > size * 0.85
+        for c in chars[1:]
+    ):
+        return False
+    b, ink = base.box, base.visual_bbox.box
+    return (ink is not None and abs(line.x - b.x) <= 0.09 * size
+            and abs(line.x2 - b.x2) <= 0.09 * size
+            and abs(line.y - b.y2) <= 0.18 * size
+            and 0.015 * size <= line.y - ink.y2 <= 0.34 * size)
+
+
+def _numeric_fraction(chars, line):
+    """要求分数线上下各有一排紧邻的数字，至少一排的宽度接近分数线。"""
+    rows = [[], []]
+    for char in chars:
+        if not (char.char_unicode or "").isdecimal() or not char.visual_bbox:
+            continue
+        ink = char.visual_bbox.box
+        size = char.pdf_style.font_size if char.pdf_style else None
+        if not size or not ink or not line.x <= (ink.x + ink.x2) / 2 <= line.x2:
+            continue
+        if 0 <= ink.y - line.y <= 0.45 * size:
+            rows[0].append(ink)
+        if 0 <= line.y - ink.y2 <= 0.45 * size:
+            rows[1].append(ink)
+    if not all(rows):
+        return False
+    width = line.x2 - line.x
+    edges = [(min(g.x for g in row), max(g.x2 for g in row)) for row in rows]
+    return (all(abs(a + b - line.x - line.x2) < 0.35 * width for a, b in edges)
+            and any(0.45 * width <= b - a <= 1.12 * width for a, b in edges))
+
+
+def _numeric_runs(compositions):
+    """只合并同一正文行、两端已识别为公式、内部只剩数值和运算符的碎片。"""
+    start = None
+    for i, comp in enumerate(compositions):
+        part = comp.pdf_formula or comp.pdf_line
+        if part is None or any(
+            not re.fullmatch(r"[\d\s.,+−·⋅×=*/%±<>≤≥\-]", ch.char_unicode or "")
+            for ch in part.pdf_character
+        ):
+            start = None
+            if comp.pdf_formula:
+                yield i, i + 1
+            continue
+        if not comp.pdf_formula:
+            continue
+        if (start is None or comp.pdf_formula.line_id is None
+                or comp.pdf_formula.line_id != compositions[start].pdf_formula.line_id):
+            start = i
+        if i > start:
+            yield start, i + 1
+        yield i, i + 1
+
+
+def _bind_inline_rules(finder, page):
+    """给面积包含率为零的行内横线确定唯一归属，沿用原生公式的搬移和输出。"""
+    if not page.pdf_curve or not page.pdf_paragraph:
+        return
+    from babeldoc.format.pdf.document_il import PdfFormula, PdfParagraphComposition
+
+    protected = [area.box for area in page.page_layout if area.box and
+                 area.class_name in {"figure", "table", "isolate_formula", "formula_caption"}]
+    index = defaultdict(list)
+    for curve in page.pdf_curve:
+        if _thin_rule(curve) and curve.xobj_id is not None:
+            index[curve.xobj_id, math.floor(curve.box.y / 16)].append(curve)
+    if not index:
+        return
+    claims = defaultdict(dict)
+    for paragraph in page.pdf_paragraph:
+        if paragraph.layout_label not in _PROSE_LAYOUTS:
+            continue
+        parts = paragraph.pdf_paragraph_composition
+        for start, stop in _numeric_runs(parts):
+            chars = [char for char in _composition_characters(parts[start:stop])
+                     if (char.char_unicode or "").strip()]
+            if not chars or any(c.formula_layout_id is not None or c.xobj_id != chars[0].xobj_id
+                                or not c.box for c in chars):
+                continue
+            y0 = min(c.box.y for c in chars)
+            y1 = max(c.box.y2 for c in chars)
+            if y1 - y0 > 48:
+                continue
+            for bucket in range(math.floor(y0 / 16), math.floor((y1 + 3) / 16) + 1):
+                for curve in index.get((chars[0].xobj_id, bucket), ()):
+                    line = curve.box
+                    if any(b.x <= line.x2 and b.x2 >= line.x and b.y <= line.y <= b.y2
+                           for b in protected):
+                        continue
+                    if not ((stop == start + 1 and _overline_base(chars, line))
+                            or _numeric_fraction(chars, line)):
+                        continue
+                    # 一个分数也可能已经完整包含于更大的数学表达式。按段落记录，
+                    # 保留覆盖完整数值表达式的区间。两个不同的段落同时认领则放弃。
+                    candidates = claims[id(curve)]
+                    old = candidates.get(id(paragraph))
+                    if not old or (start <= old[1] and stop >= old[2]):
+                        candidates[id(paragraph)] = (paragraph, start, stop, curve)
+                    elif start >= old[2] or stop <= old[1]:
+                        candidates[("conflict", id(paragraph))] = None
+
+    groups = defaultdict(list)
+    for candidates in claims.values():
+        if len(candidates) == 1:
+            paragraph, start, stop, curve = next(iter(candidates.values()))
+            groups[id(paragraph), start, stop].append((paragraph, curve))
+    moved = set()
+    for (_, start, stop), owners in sorted(groups.items(), reverse=True):
+        paragraph = owners[0][0]
+        parts = paragraph.pdf_paragraph_composition
+        formula = parts[start].pdf_formula
+        if stop > start + 1:
+            run = parts[start:stop]
+            formula = PdfFormula(
+                pdf_character=list(_composition_characters(run)), line_id=formula.line_id,
+                pdf_curve=[c for item in run if item.pdf_formula for c in item.pdf_formula.pdf_curve],
+                pdf_form=[f for item in run if item.pdf_formula for f in item.pdf_formula.pdf_form],
+            )
+            finder.update_formula_data(formula)
+            parts[start:stop] = [PdfParagraphComposition(pdf_formula=formula)]
+        for _, curve in owners:
+            if id(curve) not in moved:
+                formula.pdf_curve.append(curve)
+                moved.add(id(curve))
+    if moved:
+        page.pdf_curve[:] = [curve for curve in page.pdf_curve if id(curve) not in moved]
+
+
+def _install_inline_rules(klass):
+    original = klass.collect_contained_elements
+    if getattr(original, "_ztf_inline_rules", False):
+        return
+
+    @functools.wraps(original)
+    def collect(self, page):
+        result = original(self, page)
+        _bind_inline_rules(self, page)
+        return result
+
+    collect._ztf_inline_rules = True
+    klass.collect_contained_elements = collect
+
+
 def install_inline_formula_patch():
     from babeldoc.format.pdf.document_il.midend.styles_and_formulas import (
         StylesAndFormulas,
     )
 
     _install_prose_recovery_patch()
+    _install_inline_rules(StylesAndFormulas)
     original = StylesAndFormulas._classify_characters_in_composition
     if getattr(original, "_ztf_inline_atoms", False):
         return

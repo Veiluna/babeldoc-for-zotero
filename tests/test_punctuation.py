@@ -17,6 +17,27 @@ SPEC.loader.exec_module(runner)
 
 
 class TranslatedPunctuationTest(unittest.TestCase):
+    def test_repeated_cross_reference_keeps_the_styled_link_and_its_number(self):
+        from types import SimpleNamespace
+        source = SimpleNamespace(unicode="This is illustrated in Fig. 17.", layout_label="plain text")
+        styled = "<style id='6'>图</style> <style id='9'>17</style>"
+        norm = runner._normalize_translated_punctuation
+        self.assertEqual(norm("结论。图"+styled+"展示了结果。", source), "结论。"+styled+"展示了结果。")
+        self.assertEqual(norm("如图"+styled, source), "如"+styled)
+        self.assertEqual(norm("地图"+styled, source), "地图"+styled)
+        self.assertEqual(norm("如图"+styled.replace("17","19"), source), "如图"+styled.replace("17","19"))
+        self.assertEqual(norm("图图 17. 结果", source), "图图 17. 结果")
+
+    def test_caption_period_is_removed_only_before_the_verified_source_number(self):
+        from types import SimpleNamespace
+        cap = SimpleNamespace(unicode="Fig. 13. Results.", layout_label="figure_caption")
+        norm = runner._normalize_translated_punctuation
+        text = "<style id='1'>图。</style> <style id='2'>13.</style> 结果。"
+        self.assertEqual(norm(text, cap), text.replace("图。", "图"))
+        self.assertEqual(norm("图。 130. 结果。", cap), "图。 130. 结果。")
+        self.assertEqual(norm("图。 13. 结果。"), "图。 13. 结果。")
+        self.assertEqual(norm("表。 13. 结果。", cap), "表。 13. 结果。")
+
     def test_ascii_comma_before_chinese_punctuation_is_removed(self) -> None:
         self.assertEqual(
             runner._normalize_translated_punctuation(

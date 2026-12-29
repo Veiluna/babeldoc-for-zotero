@@ -11,6 +11,20 @@ import ztf_links as links
 
 
 class LinkPageCacheTests(unittest.TestCase):
+    def test_character_rectangles_are_shared_only_by_identical_regions_inside_one_job(self):
+        doc = self.document()
+        doc._ztf_link_cache = links._PageCache()
+        a = links._text_chars(doc[0], doc[0].rect)
+        self.assertIs(a, links._text_chars(doc[0], doc[0].rect))
+        self.assertIsNot(a, links._text_chars(doc[1], doc[0].rect))
+        self.assertIsNot(a, links._text_chars(doc[0], pymupdf.Rect(20, 30, 75, 60)))
+        self.assertGreater(len(a), 1)
+        before = [tuple(box) for _, box in a]
+        links._target_text_candidates(doc[0], "boundary", doc[0].rect)
+        self.assertEqual(before, [tuple(box) for _, box in a])
+        doc._ztf_link_cache = links._PageCache()
+        self.assertIsNot(a, links._text_chars(doc[0], doc[0].rect))
+
     def document(self):
         doc = pymupdf.open()
         self.addCleanup(doc.close)

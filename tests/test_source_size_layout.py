@@ -302,6 +302,29 @@ class SourceSizeTypesettingEntryTest(unittest.TestCase):
         self.assertEqual([c.box.y for c in page.pdf_character], original)
         self.assertTrue(all(c.pdf_character.box.y >= 448 for c in other.pdf_paragraph_composition))
 
+    def test_shorter_translation_spreads_whitespace_in_a_continuous_prose_column(self):
+        document, first, second, heading, other = self.column_document("中文正文有足够的行间距。" * 3)
+        page = document.page[0]
+        page.pdf_character.clear()
+        page.pdf_curve.clear()
+        page.pdf_form.clear()
+        page.page_layout.clear()
+        first.box.y, first.box.y2 = 410, 500
+        second.box.y, second.box.y2 = 380, 408
+        self.engine.typesetting_document(document)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        self.assertGreater(second.box.y2, 412)
+        self.assertGreaterEqual(second.box.y,380)
+        self.assertEqual(first.box.x,60)
+        self.assertEqual(other.box.x,240)
+        self.assertEqual(heading.box.y,350)
+        self.assertEqual("".join(c.pdf_character.char_unicode for c in second.pdf_paragraph_composition),
+                         "后续正文保持完整。")
+        gap = min(c.pdf_character.box.y for c in first.pdf_paragraph_composition) - max(
+            c.pdf_character.box.y2 for c in second.pdf_paragraph_composition)
+        self.assertGreaterEqual(gap,2)
+        self.assertLess(gap,48)
+
     def test_reflow_preserves_room_for_original_paragraph_gap(self):
         document, first, second, *_ = self.column_document("同栏正文。" * 8)
         page = document.page[0]
@@ -571,6 +594,43 @@ class SourceSizeTypesettingEntryTest(unittest.TestCase):
                 dot = next(i for i, char in enumerate(chars) if char.char_unicode == "。")
                 self.assertAlmostEqual(chars[dot].box.y, chars[dot - 1].box.y)
 
+    def test_short_chinese_tail_takes_words_from_previous_line_at_source_size(self):
+        text = "中文正文测试中文正文测试中文正文测试中文正文测试样。"
+        paragraph = self.paragraph(text, 12 * SOURCE_SIZE + .1, 150, 400)
+        document = self.document([paragraph])
+        self.source_snapshot(paragraph)
+        self.engine.typesetting_document(document)
+        chars = [c.pdf_character for c in paragraph.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars), text)
+        self.assertEqual(len({round(c.box.y, 2) for c in chars}), 3)
+        self.assertGreaterEqual(sum(c.box.y == chars[-1].box.y for c in chars), 4)
+        self.assertEqual({c.pdf_style.font_size for c in chars}, {paragraph.pdf_style.font_size})
+
+    def test_citation_is_not_left_on_a_line_of_its_own(self):
+        text = "研究表明真实数据集更可靠[7]。"
+        paragraph = self.paragraph(text, 12.2 * SOURCE_SIZE, 100, 400)
+        document = self.document([paragraph])
+        self.source_snapshot(paragraph)
+        self.engine.typesetting_document(document)
+        chars = [c.pdf_character for c in paragraph.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars), text)
+        self.assertEqual(len({round(c.box.y, 2) for c in chars}), 2)
+        self.assertEqual(chars[-1].box.y, chars[text.index("可")].box.y)
+
+    def test_short_section_heading_uses_only_the_space_above_its_own_column(self):
+        title = self.paragraph("3.1 数据集的构建", 41, 12, 487)
+        title.layout_label = "title"
+        body = self.paragraph("对应栏正文。", 146, 65, 413)
+        doc = self.document([title, body])
+        doc.page[0].cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 420, 600))
+        for p in (body, title):
+            self.source_snapshot(p)
+        self.engine.typesetting_document(doc)
+        chars = [c.pdf_character for c in title.pdf_paragraph_composition]
+        self.assertEqual(len({round(c.box.y, 2) for c in chars}), 1)
+        self.assertEqual({round(c.pdf_style.font_size, 3) for c in chars}, {round(SOURCE_SIZE, 3)})
+        self.assertLessEqual(max(c.box.x2 for c in chars), 206)
+
     def test_parallel_citations_wrap_between_entries(self) -> None:
         text = "前文（Milletari et al., 2016；张三等，2020）后文"
         paragraph = self.paragraph(text, 90.706, 200, 400)
@@ -583,6 +643,77 @@ class SourceSizeTypesettingEntryTest(unittest.TestCase):
         for entry in ("（Milletari et al., 2016；", "张三等，2020）"):
             start = text.index(entry)
             self.assertEqual(len({round(c.box.y, 4) for c in chars[start:start + len(entry)]}), 1)
+
+    def test_single_oversize_citation_uses_word_boundaries(self):
+        text = "相关研究（Swagatika Prusty and Liberatore，2011）。"
+        paragraph = self.paragraph(text, 116, 160, 400)
+        document = self.document([paragraph])
+        document.page[0].cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 400, 600))
+        document.page[0].mediabox = self.il.Mediabox(box=self.il.Box(0, 0, 400, 600))
+        self.source_snapshot(paragraph)
+        self.engine.typesetting_document(document)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        chars = [c.pdf_character for c in paragraph.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars).replace(" ", ""),
+                         text.replace(" ", ""))
+        self.assertTrue(all(c.box.x2 <= 176.001 for c in chars))
+        for left, right in itertools.pairwise(chars):
+            if left.box.y != right.box.y:
+                self.assertNotEqual(left.char_unicode, "（")
+                self.assertNotIn(right.char_unicode, "，）。")
+        for word in ("Swagatika", "Prusty", "Liberatore", "2011）。"):
+            visible = "".join(c.char_unicode for c in chars)
+            offset = visible.index(word)
+            self.assertEqual(len({c.box.y for c in chars[offset:offset+len(word)]}), 1)
+
+    def test_oversize_citation_can_share_first_line_with_a_short_chinese_phrase(self):
+        text = "技术（Swagatika Prusty and Liberatore，2011）。"
+        paragraph = self.paragraph(text, 116, 130, 400)
+        document = self.document([paragraph])
+        self.source_snapshot(paragraph)
+        self.engine.typesetting_document(document)
+        chars = [c.pdf_character for c in paragraph.pdf_paragraph_composition]
+        self.assertEqual(chars[0].box.y, chars[text.index("S")].box.y)
+        visible = "".join(c.char_unicode for c in chars)
+        self.assertEqual(visible.replace(" ", ""), text.replace(" ", ""))
+        self.assertEqual(chars[-1].box.y, chars[visible.index("Liberatore")].box.y)
+
+    def test_unbroken_url_component_never_aborts_a_document(self):
+        text = "下载 https://example.org/" + "abcdefgh123456" * 5 + "。"
+        paragraph = self.paragraph(text, 94, 180, 400)
+        doc = self.document([paragraph])
+        doc.page[0].cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 400, 600))
+        doc.page[0].mediabox = self.il.Mediabox(box=self.il.Box(0, 0, 400, 600))
+        self.source_snapshot(paragraph)
+        self.engine.typesetting_document(doc)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        chars = [c.pdf_character for c in paragraph.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars), text)
+        self.assertTrue(all(c.box.x2 <= 154.001 for c in chars))
+        self.assertEqual(chars[-1].box.y, chars[-2].box.y)
+
+    def test_page_wrapper_forms_are_not_painted_barriers(self):
+        il = self.il
+        text = "外层容器里的译文。" * 5
+        document, first, second, _, other = self.column_document(text)
+        self.source_snapshot(other)
+        page = document.page[0]
+        for paragraph in page.pdf_paragraph:
+            paragraph.xobj_id = 2
+        for index in (1, 2):
+            area = il.Box(-0.02, -0.04, 400.04, 600.06)
+            page.pdf_xobject.append(il.PdfXobject(box=area, xobj_id=index, xref_id=80 + index,
+                                                  pdf_font=[il.PdfFont(font_id="base")]))
+            page.pdf_form.append(il.PdfForm(
+                box=area, xobj_id=index - 1, form_type="form",
+                pdf_form_subtype=il.PdfFormSubtype(
+                    pdf_xobj_form=il.PdfXobjForm(xref_id=80 + index, do_args=f"Im{index}"))))
+        self.engine.typesetting_document(document)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        self.assertEqual(first.unicode, text)
+        self.assertEqual(second.unicode, "后续正文保持完整。")
+        self.assertEqual(len(page.pdf_form), 3)
+        self.assertEqual([p.relocation_transform for p in page.pdf_form[1:]], [[], []])
 
     def test_long_parenthetical_prose_wraps_at_body_size(self) -> None:
         for note in ("（" + "这是普通说明文字" * 6 + "）",

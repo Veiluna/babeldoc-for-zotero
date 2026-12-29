@@ -40,8 +40,8 @@ _PYTHON_CANDIDATES = [
     # handoff 检出目录：...\codex\Projects\zotero-connectors\babeldoc-for-zotero-handoff
     # BabelDOC 环境：G:\ProgramData\zotero-translate-files\babeldoc-env。
     REPO_ROOT / "babeldoc-env" / "python.exe",
-    REPO_ROOT.parents[3] / "zotero-translate-files" / "babeldoc-env" / "python.exe",
-    REPO_ROOT.parents[2] / "zotero-translate-files" / "babeldoc-env" / "python.exe",
+    *(ancestor / "zotero-translate-files" / "babeldoc-env" / "python.exe"
+      for ancestor in REPO_ROOT.resolve().parents[2:4][::-1]),
     Path(r"G:\ProgramData\zotero-translate-files\babeldoc-env\python.exe"),
 ]
 BABELDOC_PYTHON = next((path for path in _PYTHON_CANDIDATES if path.is_file()), None)

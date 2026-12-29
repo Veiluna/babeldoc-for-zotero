@@ -9,6 +9,54 @@ from tests.test_split_compose import SplitComposeFixture
 import ztf_split_compose as compose
 
 class SplitLinksTests(SplitComposeFixture, unittest.TestCase):
+    def test_unmapped_anchor_is_auditable_without_exporting_destination_content(self):
+        events=[]
+        with fitz.open() as source, fitz.open() as mono, fitz.open() as output:
+            page=source.new_page()
+            page.insert_link({"kind":fitz.LINK_URI, "from":fitz.Rect(10,10,40,20),
+                              "uri":"https://example.invalid/private"})
+            source.reload_page(page)
+            stats=compose._rebuild_split_links(source,mono,output,{},log=events.append)
+        self.assertEqual(stats['links_unresolved'],1)
+        self.assertEqual(events,[{"event":"split_navigation_unresolved","reason":"anchor_unmapped",
+                                  "source_index":0,"side":"en","link_index":0}])
+
+    def test_caption_target_uses_next_heading_in_its_column_over_previous_span(self):
+        items=[
+            compose.RegionPlacement(0,0,'a','mono','span',(85,215,362,228),(85,215,362,228),
+                                    (1,0,0,1,0,0)),
+            compose.RegionPlacement(0,1,'b','mono','zh',(318,235,515,248),(318,235,515,248),
+                                    (1,0,0,1,0,0)),
+        ]
+        self.assertEqual(compose._navigation_target(compose._navigation_index(items),0,(318,231),'zh'),
+                         (1,fitz.Point(318,231),""))
+
+    def test_shared_figure_is_a_destination_but_not_a_duplicate_anchor(self):
+        bounds=(55,105,558,241)
+        obj=compose.RegionPlacement(2,4,'a','shared','object',bounds,bounds,(1,0,0,1,0,0))
+        index=compose._navigation_index([obj])
+        for side in ('en','zh'):
+            self.assertEqual(compose._navigation_target(index,2,(55,80),side),
+                             (4,fitz.Point(55,80),""))
+        self.assertNotIn(('source',2),index)
+
+    def test_destination_just_above_reference_preserves_original_vertical_coordinate(self):
+        p=compose.RegionPlacement(1,3,'b','source','en',(230,303,365,311),(30,303,165,311),
+                                  (1,0,0,1,-200,0))
+        target=compose._navigation_target(compose._navigation_index([p]),1,(231,300),'en')
+        self.assertEqual(target,(3,fitz.Point(31,300),""))
+        fallback=compose._navigation_target(compose._navigation_index([p]),1,(231,120),'en')
+        self.assertEqual(fallback[2],"target_unmapped")
+
+    def test_small_overlaps_never_duplicate_one_link_on_the_same_output_side(self):
+        def region(y,out=0):
+            bounds=(50,y,150,y+10)
+            return compose.RegionPlacement(0,out,'a','mono','span',bounds,bounds,(1,0,0,1,0,0))
+        hits=compose._anchor_pieces(fitz.Rect(80,100,96,111),
+                                    [region(91),region(100),region(100),region(110),region(100,1)])
+        self.assertEqual([(p.out,tuple(box)) for p,box in hits],
+                         [(0,(80,100,96,110)),(1,(80,100,96,110))])
+
     def test_document_modal_starts_drive_layers_regions_links_and_toc(self):
         layout=self.fixture()
         for path in (self.source,self.mono,self.root/'variants.pdf'):

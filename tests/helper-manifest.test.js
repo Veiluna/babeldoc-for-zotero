@@ -17,6 +17,8 @@ const helperFiles = fs
   .filter(name => name.endsWith(".py") && name !== runnerFile)
   .sort();
 const expectedHelpers = [
+  "ztf_body_layout.py",
+  "ztf_dense_plots.py",
   "ztf_figure_background.py",
   "ztf_figure_text.py",
   "ztf_inline_formulas.py",
@@ -82,6 +84,7 @@ const loadedModules = [...new Set(Array.from(
 assert.deepEqual(
   loadedModules,
   [
+    "ztf_body_layout.py",
     "ztf_figure_background.py",
     "ztf_figure_text.py",
     "ztf_links.py",

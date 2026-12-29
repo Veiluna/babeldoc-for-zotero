@@ -22,6 +22,7 @@ it can be copied next to the runner and tested without importing BabelDOC.
 
 from __future__ import annotations
 
+import copy
 import re
 import unicodedata
 from typing import Any, Iterable
@@ -29,6 +30,7 @@ from typing import Any, Iterable
 
 _STYLE_TAG_RE = re.compile(r"<style\b[^>]*>|</style\s*>", re.I)
 _STYLE_OPEN_RE = re.compile(r"<style id='(?P<id>[^']+)'>", re.I)
+_EMPTY_STYLE_RE = re.compile(r"(?P<open><style id='\d+'>)(?P<gap>\s*)</style>")
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _NUMBER_RE = re.compile(r"^[\s\[\](){}0-9.,;:!?+\-\u2013\u2014/]+$")
 _MARKER_RE = re.compile(
@@ -216,6 +218,86 @@ def citation_span_issues(
                 }
             )
     return issues
+
+
+def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=True) -> int:
+    """Move a leading comma to the preceding prose run, outside any style tags.
+
+    A sentence may cross a column *and* a page. In that case only the second
+    boundary carries a sibling id. The adjacent-item rule is restricted to
+    the main document queue, never a sparse list of repairs.
+    """
+    by_id = {str(item["id"]): item for item in inputs if "id" in item}
+    translated = {
+        str(item["id"]): item for item in outputs
+        if isinstance(item, dict) and "id" in item and isinstance(item.get("output"), str)
+        and not item.get("_ztf_deferred") and not item.get("_ztf_failed")
+    }
+    moved = 0
+    for i, current in enumerate(inputs):
+        tail = translated.get(str(current.get("id")))
+        if not tail or current.get("layout_label") not in body_labels:
+            continue
+        match = re.match(r"^\s*[,，]\s*(?=[\u3400-\u9fff])", tail["output"])
+        if not match:
+            continue
+        if current.get("continued_from") is not None:
+            prior = by_id.get(str(current["continued_from"]))
+            if not prior or prior.get("fragment_id") != current.get("fragment_id"):
+                continue
+        elif (allow_adjacent and i and current.get("fragment_part") == "first"
+              and re.match(r"^[a-z]", current.get("input") or "")
+              and tail["output"][match.end():].startswith(("并", "但", "而", "且"))):
+            prior = inputs[i - 1]
+        else:
+            continue
+        head = translated.get(str(prior.get("id")))
+        if not head or head is tail or prior.get("layout_label") not in body_labels:
+            continue
+        text = head["output"].rstrip()
+        if not re.search(r"[\u3400-\u9fff]", text) or text.endswith(tuple("。！？：；.!?:;")):
+            continue
+        if not text.endswith(("，", ",")):
+            head["output"] = text + "，"
+        tail["output"] = tail["output"][match.end():]
+        moved += 1
+    return moved
+
+
+def prune_empty_styles(translate_input: Any) -> Any:
+    """Drop backend wrappers around word gaps before counting/sending tokens.
+
+    Some publishers encode each space in its own font. A normal prose line
+    then carries dozens of meaningless markup pairs. Only consume exact,
+    unique BabelDOC placeholders, keeping whitespace and real styles intact.
+    """
+    text = getattr(translate_input, "unicode", None)
+    if not isinstance(text, str) or not _EMPTY_STYLE_RE.search(text):
+        return translate_input
+    placeholders = getattr(translate_input, "placeholders", ()) or ()
+    reserved = getattr(translate_input, "original_placeholder_tokens", {}) or {}
+    removable = {
+        obj.left_placeholder for obj in _rich_placeholders(placeholders)
+        if obj.right_placeholder == "</style>"
+        and obj.left_placeholder not in reserved
+        and not _span_text(obj).strip()
+        and text.count(obj.left_placeholder) == 1
+    }
+    removed = set()
+
+    def unwrap(match):
+        if match["open"] not in removable:
+            return match[0]
+        removed.add(match["open"])
+        return match["gap"]
+
+    clean = _EMPTY_STYLE_RE.sub(unwrap, text)
+    if not removed:
+        return translate_input
+    result = copy.copy(translate_input)
+    result.unicode = clean
+    result.placeholders = [p for p in placeholders if getattr(p, "left_placeholder", None) not in removed]
+    return result
 
 
 def simplify_rich_text_source(

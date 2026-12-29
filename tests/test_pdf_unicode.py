@@ -107,6 +107,21 @@ class PdfUnicodeTest(unittest.TestCase):
                 doc.subset_fonts()
             doc.save(path)
 
+    def test_variant_cmap_only_touches_generated_fonts_and_keeps_appearance(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
+            source = Path(temp) / "variant.pdf"
+            self._fixture(source, subset=False)
+            with pymupdf.open(source) as doc:
+                raw, pixels = text(doc), doc[0].get_pixmap().samples
+                self.assertIn("\uf967", raw)
+                runner._reproduce_generated_cmaps(doc, {"Other.ttf"})
+                self.assertEqual(text(doc), raw)
+                runner._reproduce_generated_cmaps(doc, {FONT.name})
+                with pymupdf.open(stream=doc.tobytes(), filetype="pdf") as fixed:
+                    self.assertIn("不", text(fixed))
+                    self.assertNotIn("\uf967", text(fixed))
+                    self.assertEqual(fixed[0].get_pixmap().samples, pixels)
+
     def test_generated_font_with_and_without_subset_prefix(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
             for subset in (False, True):

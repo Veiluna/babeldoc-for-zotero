@@ -8,7 +8,9 @@ install 在翻译前抽出图表对象，写出 mono/variants 时以原页矢量
 import copy
 import functools
 import json
+import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
@@ -119,11 +121,18 @@ def _inside(box, owner):
             and box[2] <= owner[2] and box[3] <= owner[3])
 
 
-def object_region(bounds, figure_boxes, gutters):
+def object_region(bounds, figure_boxes, gutters, page_size=None):
     """图形随最小完整包含它的图表公式归属，否则按自身框；不扩框。"""
     containing = [box for box in figure_boxes if _inside(bounds, box)]
     if containing:
         bounds = min(containing, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+    elif page_size:
+        # 页角的出版标志不属于正文栏。它随跨栏标题留在原位，避免平移到标题中间。
+        width, height = page_size
+        x0, y0, x1, y1 = bounds
+        if ((x0 <= 2 or x1 >= width - 2) and (y1 <= height * .2 or y0 >= height * .8)
+                and 8 <= x1 - x0 <= width * .07 and 8 <= y1 - y0 <= height * .07):
+            return SPANNING
     return _region(bounds, gutters)
 
 
@@ -263,9 +272,11 @@ def create_variants(
     convert = convert_box or (lambda box: _page_box(page, box))
     figure_boxes = [convert(item.box) for item in page.page_layout
                     if item.class_name in _FIGURE_LABELS]
+    crop = getattr(getattr(page, "cropbox", None), "box", None)
+    page_size = (crop.x2 - crop.x, crop.y2 - crop.y) if crop else None
 
     def own_region(item):
-        return object_region(convert(item.box), figure_boxes, columns.gutters)
+        return object_region(convert(item.box), figure_boxes, columns.gutters, page_size)
 
     all_forms = [*page.pdf_form, *_formula_forms(page.pdf_paragraph)]
     carriers = _form_carriers(page, all_forms)
@@ -450,7 +461,101 @@ def _copy_render_page(page):
     return isolated
 
 
-def render_variants(creator: Any, variants: tuple[Variant, ...], output_pdf: str) -> None:
+def _drop_unused_forms(page):
+    """单页私有变体若完全没有调用 XObject，就不把整套原图复制到每个栏。"""
+    doc = page.parent
+    try:
+        if (doc.xref_get_key(page.xref, "Resources")[0] != "dict"
+                or doc.xref_get_key(page.xref, "Resources/XObject")[0] == "null"
+                or b"Do" in page.read_contents()
+                or any(font[2] == "Type3" for font in page.get_fonts())
+                or doc.xref_get_key(page.xref, "Resources/Pattern")[0] != "null"):
+            return False
+        doc.xref_set_key(page.xref, "Resources/XObject", "null")
+    except Exception:
+        # 资源依赖无法确定时让 insert_pdf 原样复制。
+        return False
+    return True
+
+
+def _font_objects(pdf, root):
+    """仅接受排版器写出的 Identity-H、单后代、嵌入式 TrueType 结构。"""
+    kind, value = pdf.xref_get_key(root, "DescendantFonts")
+    match = re.fullmatch(r"\[\s*(\d+)\s+0\s+R\s*\]", value)
+    if kind != "array" or not match:
+        return None
+    cid = int(match[1])
+    if pdf.xref_get_key(cid, "Subtype") != ("name", "/CIDFontType2"):
+        return None
+    if pdf.xref_get_key(cid, "CIDToGIDMap")[1] not in ("null", "/Identity"):
+        return None
+    refs = [root, cid]
+    for key in ("FontDescriptor", "FontFile2"):
+        kind, ref = pdf.xref_get_key(refs[-1], key)
+        if kind != "xref":
+            return None
+        refs.append(int(ref.split()[0]))
+    return tuple(refs)
+
+
+def _subset_variant_fonts(path, resources):
+    """从试算文档取回指定字库，不把全局子集化对原文、数学字体的改动带入成品。"""
+    import pymupdf
+
+    if not resources:
+        return 0
+    path = Path(path)
+    temporary = None
+    try:
+        with pymupdf.open(path) as pdf:
+            roots = {f[0] for page in pdf for f in page.get_fonts(full=True)
+                     if f[4] in resources and f[1:3] == ("ttf", "Type0")
+                     and f[5] == "Identity-H" and "+" not in f[3]}
+            candidates = []
+            for root in sorted(roots):
+                refs = _font_objects(pdf, root)
+                if refs:
+                    kind, length = pdf.xref_get_key(refs[-1], "Length1")
+                    if kind == "int" and int(length) >= 2 * 1024 * 1024:
+                        candidates.append((refs, int(length)))
+            if not candidates:
+                return 0
+            count = 0
+            with pymupdf.open(path) as probe:
+                probe.subset_fonts()
+                for refs, length in candidates:
+                    root, cid, descriptor, stream = refs
+                    if _font_objects(probe, root) != refs:
+                        continue
+                    name = probe.xref_get_key(root, "BaseFont")[1]
+                    if not re.match(r"^/[A-Z]{6}\+", name):
+                        continue
+                    data = probe.xref_stream(stream)
+                    if not data or len(data) >= length:
+                        continue
+                    # 页内容、宽度、ToUnicode 和原 PDF 的其它字库保持原样。
+                    pdf.update_stream(stream, data)
+                    pdf.xref_set_key(stream, "Length1", str(len(data)))
+                    for obj, key in ((root, "BaseFont"), (cid, "BaseFont"), (descriptor, "FontName")):
+                        pdf.xref_set_key(obj, key, name.replace(" ", "#20"))
+                    count += 1
+            if not count:
+                return 0
+            with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".pdf", delete=False) as handle:
+                temporary = Path(handle.name)
+            pdf.save(temporary, garbage=3, deflate=True)
+            with pymupdf.open(temporary) as check:
+                if check.is_repaired or len(check) != len(pdf):
+                    raise ValueError("variant_font_save_invalid")
+        temporary.replace(path)
+        return count
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def render_variants(creator: Any, variants: tuple[Variant, ...], output_pdf: str,
+                    *, fix_generated_cmaps=None) -> None:
     """只复用 0.6.4 字体/内容流写出器，不调用 write，不重排、不改原文件。
 
     每份变体重新打开解析用 PDF，避免共享 xref/Form 流被上一份变体改写；
@@ -480,14 +585,20 @@ def render_variants(creator: Any, variants: tuple[Variant, ...], output_pdf: str
                 timing.call('ztf_split_variants.restore_media_box[render_variants]',
                             writer.restore_media_box, pdf, creator.mediabox_data)
                 number = document.page[0].page_number
+                if hasattr(pdf, "xref_get_key"):
+                    _drop_unused_forms(pdf[number])
                 timing.call('ztf_split_variants.insert_pdf[render_variants]',
                             output.insert_pdf, pdf, from_page=number, to_page=number,
                             links=False, annots=False, widgets=False)
+        if fix_generated_cmaps is not None:
+            resources = getattr(getattr(creator, "font_mapper", None), "fontid2fontpath", {})
+            if resources:
+                fix_generated_cmaps(output, resources)
         timing.call('ztf_split_variants.save[render_variants]',
                     output.save, output_pdf, garbage=4, deflate=True)
 
 
-def install(log: Callable[[dict], None], precompute_source=None) -> None:
+def install(log: Callable[[dict], None], precompute_source=None, *, fix_generated_cmaps=None) -> None:
     """由 runner 的单个挂接点安装；调用方只在 ZTF_SPLIT_DUAL=1 时调用。
 
     sidecar: <mono.pdf>.variants.json，pdf_path + 0 起源页/变体页/栏号映射，
@@ -677,7 +788,16 @@ def install(log: Callable[[dict], None], precompute_source=None) -> None:
         try:
             if variants:
                 try:
-                    render_variants(creator, tuple(variants), str(temporary))
+                    options = {"fix_generated_cmaps": fix_generated_cmaps} if fix_generated_cmaps else {}
+                    render_variants(creator, tuple(variants), str(temporary), **options)
+                    try:
+                        resources = getattr(getattr(creator, "font_mapper", None), "fontid2fontpath", {})
+                        count = timing.call("ztf_split_variants.subset[write]",
+                                            _subset_variant_fonts, temporary, resources)
+                        if count:
+                            log({"event": "split_variant_fonts_subset", "count": count})
+                    except Exception as error:  # 保留完整字库，继续正常合成。
+                        log({"event": "split_variant_fonts_retained", "error": type(error).__name__})
                     if variant_backgrounds:
                         inject_background_sequence(
                             str(temporary), str(creator.original_pdf_path),
