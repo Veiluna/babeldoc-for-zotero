@@ -1,9 +1,10 @@
 /* global Zotero, ZoteroTranslateFilesConfig, Services, IOUtils, PathUtils, ChromeUtils, Cc, Ci, crypto */
 
+var installerModuleVersion = 4;
 var installerPriorSingleton = Zotero.__babeldocForZoteroInstaller;
 var installerPriorBarrier = null;
 var installerPriorBarrierFinish = null;
-if (installerPriorSingleton && installerPriorSingleton.__moduleVersion !== 3 &&
+if (installerPriorSingleton && installerPriorSingleton.__moduleVersion !== installerModuleVersion &&
     typeof installerPriorSingleton.isInstalling === "function") {
   try {
     if (installerPriorSingleton.isInstalling()) {
@@ -46,13 +47,18 @@ if (installerPriorSingleton && installerPriorSingleton.__moduleVersion !== 3 &&
 }
 
 var ZoteroTranslateFilesInstaller = installerPriorSingleton &&
-  installerPriorSingleton.__moduleVersion === 3
+  installerPriorSingleton.__moduleVersion === installerModuleVersion
   ? installerPriorSingleton
   : (function (initialInstallBarrier) {
   var UV_VERSION = "0.13.1";
   var PYTHON_VERSION = "3.12";
   var BABELDOC_VERSION = "0.6.4";
-  var PREFERENCE_PREFIX = "extensions.babeldoc-for-zotero.";
+  var DIRECTML_VERSION = "1.24.4";
+  var DIRECTML_SHA256 = "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614";
+  var DIRECTML_WHEEL = "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/" +
+    "onnxruntime_directml-" + DIRECTML_VERSION + "-cp312-cp312-win_amd64.whl#sha256=" + DIRECTML_SHA256;
+  var installingDirectML = null;
+  var directMLBusy = false;
   var TUNA_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple";
   var PYTHON_MIRROR = "https://registry.npmmirror.com/-/binary/python-build-standalone";
   var PACKAGE_PROBE = "import babeldoc.main; from importlib.metadata import version; assert version('BabelDOC') == '" + BABELDOC_VERSION + "'; assert int(version('bitstring').split('.')[0]) < 5";
@@ -364,7 +370,7 @@ var ZoteroTranslateFilesInstaller = installerPriorSingleton &&
 
   function notifyInstallState() {
     stateObservers.slice().forEach(function (callback) {
-      try { callback(activeInstall); } catch (error) { /* Settings status must not block installation. */ }
+      try { callback(activeInstall || directMLBusy); } catch (error) { /* Settings status must not block installation. */ }
     });
   }
 
@@ -484,6 +490,70 @@ var ZoteroTranslateFilesInstaller = installerPriorSingleton &&
     return Array.from(new Uint8Array(digest)).map(function (byte) {
       return byte.toString(16).padStart(2, "0");
     }).join("");
+  }
+
+  // The CPU and DirectML distributions install the same Python package.
+  // Confine the optional wheel to its own folder and mark it ready only
+  // after checking the provider in an isolated interpreter.
+  async function prepareDirectML(options) {
+    var signal = options.signal;
+    try {
+      throwIfAborted(signal);
+      if (!acceptingInstalls || repairOperation ||
+          selectWheel(Services.sysinfo.getProperty("arch")) !== WHEELS.amd64) return false;
+      var paths = pathsFor(baseDir());
+      if (!fileExists(paths.python) || !fileExists(paths.uv)) return false;
+      var folder = join(paths.base, "directml-" + DIRECTML_VERSION);
+      var marker = join(folder, "ready");
+      if (fileExists(join(folder, "onnxruntime", "__init__.py"))) {
+        try {
+          if ((await IOUtils.readUTF8(marker)) === DIRECTML_SHA256) return true;
+        } catch (_) { /* An interrupted install has no verified marker. */ }
+      }
+      directMLBusy = true;
+      notifyInstallState();
+      if (options.onProgress) options.onProgress({ stage: "准备本机 DirectML 版面识别组件", overall: 0 });
+      await ensureDirectory(folder);
+      var log = { parts: [] };
+      await runChild(paths.uv, ["pip", "install", "--python", paths.python, "--target", folder,
+        "--no-index", "--no-deps", "--only-binary", ":all:", "--require-hashes",
+        "--reinstall-package", "onnxruntime-directml", "onnxruntime-directml @ " + DIRECTML_WHEEL],
+        paths, "official", signal, log);
+      var check = [
+        "import sys, pathlib",
+        "root = pathlib.Path(sys.argv[1]).resolve()",
+        "sys.path.insert(0, str(root))",
+        "import onnxruntime as ort",
+        "assert pathlib.Path(ort.__file__).resolve().parent.parent == root",
+        "assert ort.__version__ == '" + DIRECTML_VERSION + "'",
+        "assert 'DmlExecutionProvider' in ort.get_available_providers()",
+      ].join("\n");
+      await runChild(paths.python, ["-I", "-B", "-c", check, folder], paths, "official", signal, log);
+      throwIfAborted(signal);
+      if (!acceptingInstalls) return false;
+      await IOUtils.writeUTF8(marker, DIRECTML_SHA256, { tmpPath: marker + ".tmp" });
+      return true;
+    } catch (_) {
+      throwIfAborted(signal);
+      return false;
+    }
+  }
+
+  async function ensureDirectML(options) {
+    options = options || {};
+    throwIfAborted(options.signal);
+    if (!installingDirectML) {
+      installingDirectML = prepareDirectML(options).finally(function () {
+        installingDirectML = null;
+        if (directMLBusy) {
+          directMLBusy = false;
+          notifyInstallState();
+        }
+      });
+    }
+    var ready = await installingDirectML;
+    throwIfAborted(options.signal);
+    return ready;
   }
 
   async function downloadWheel(paths, source, architecture, signal, logState, observers) {
@@ -1076,6 +1146,7 @@ var ZoteroTranslateFilesInstaller = installerPriorSingleton &&
         }
 
         await stopAndWaitForInstalls();
+        if (installingDirectML) await installingDirectML.catch(function () {});
         assertRepairActive(generation, options.signal);
         if (!readyBeforeStop) {
           var readyAfterStop = await isReady();
@@ -1165,17 +1236,18 @@ var ZoteroTranslateFilesInstaller = installerPriorSingleton &&
     return {
     isReady: isReady,
     ensureReady: ensureReady,
+    ensureDirectML: ensureDirectML,
     repairEnvironment: repairEnvironment,
     activate: activate,
     createInstallAbortController: makeAbortController,
     cancelInFlight: cancelInFlight,
     baseDir: baseDir,
-    isInstalling: function () { return activeInstall; },
+    isInstalling: function () { return activeInstall || directMLBusy; },
     checkEnvironment: checkEnvironment,
     addStateListener: function (callback) {
       if (typeof callback !== "function") return function () {};
       stateObservers.push(callback);
-      callback(activeInstall);
+      callback(activeInstall || directMLBusy);
       return function () {
         stateObservers = stateObservers.filter(function (listener) { return listener !== callback; });
       };
@@ -1203,7 +1275,7 @@ var ZoteroTranslateFilesInstaller = installerPriorSingleton &&
   };
 })(installerPriorBarrier);
 
-ZoteroTranslateFilesInstaller.__moduleVersion = 3;
+ZoteroTranslateFilesInstaller.__moduleVersion = installerModuleVersion;
 try {
   Zotero.__babeldocForZoteroInstaller = ZoteroTranslateFilesInstaller;
 } catch (error) {

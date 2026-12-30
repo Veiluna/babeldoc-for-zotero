@@ -15,6 +15,10 @@ sys.path.insert(0,str(ROOT/'addon/content/python'))
 import ztf_split_compose as compose
 from ztf_split_types import MARGIN,SPANNING
 from dataclasses import replace
+if __package__:
+    from .pdf_delivery_benchmark import layout_entry
+else:
+    from pdf_delivery_benchmark import layout_entry
 RANK={'hf':0,'span':1,'en':2,'zh':3}
 
 
@@ -193,8 +197,7 @@ def build_report(source_path,dual_path,mono_path=None):
         source=stack.enter_context(fitz.open(source_path))
         dual=stack.enter_context(fitz.open(dual_path))
         mono=stack.enter_context(fitz.open(mono_path)) if mono_path else None
-        _,ref=dual.xref_get_key(-1,'Info')
-        layout=json.loads(dual.xref_get_key(int(ref.split()[0]),'ZTFSplitLayout')[1])
+        layout=json.loads(layout_entry(dual)[1])
         if layout.get('v')!=1 or len(layout['pages'])!=2*len(source):
             add('metadata','ZTFSplitLayout v1',['invalid_layout']);report['status']='FAIL';return report
         add('metadata','ZTFSplitLayout v1',[])

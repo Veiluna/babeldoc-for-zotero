@@ -21,6 +21,63 @@ def line(page, index, text, baseline=20.0, box=None):
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_vertical_publication_line_stays_in_margin_on_both_sheets(self):
+        from ztf_split_lines import build_lines
+        from ztf_split_types import Char
+        def page(text, x):
+            glyphs = [Char(i,i,0,x,645-5*i,x+12,650-5*i,c) for i,c in enumerate(text)]
+            glyphs.append(Char(500,500,0,45,165,555,178,"Ordinary text",0))
+            return build_lines(0,glyphs)
+        for text in ("arXiv:2411.01234v2 [cs.AI] 10 Oct 2025",
+                     "Event Proceedings 2025 | 979-8-1234-1234-5 ©2025 | DOI: 10.1234/5678"):
+            for x in (12,578):
+                lines = page(text, x)
+                found = classify_margins([lines],[792])[0]
+                self.assertEqual(set(found), {r.index for r in lines[:-1]})
+                self.assertEqual(set(found.values()), {"vertical"})
+        for text,x in (("Estimated total annual rainfall (mm)",16),
+                       ("arXiv:1802.11234v2 [cs.CL] 03 Mar 2018",280),("DOI: 123",12)):
+            self.assertFalse(classify_margins([page(text,x)],[792])[0])
+
+    def test_overprinted_notice_and_folio_use_the_actual_digit_height(self):
+        from ztf_split_lines import build_lines
+        from ztf_split_types import Char
+        pages = []
+        notice = "978-2-X ©2025 PRESS"
+        for p in range(4):
+            glyphs = []
+            def write(text, x, y, height):
+                for n,c in enumerate(text):
+                    i = len(glyphs)
+                    glyphs.append(Char(i,i,0,x+5*n,y,x+5*(n+1),y+height,c,0))
+            if p == 0:
+                write(notice,44,746,13.7)
+                write("Title",50,40,11)
+                write(notice,44,746,13.7)
+            write(str(1241+p),293,744,16.63)
+            pages.append(build_lines(p,glyphs))
+        self.assertEqual(len(pages[0]),3)
+        self.assertIn(notice,pages[0][-1].text)
+        found = classify_margins(pages,[792]*4)
+        self.assertEqual(found[0],{0:"repeated",2:"repeated"})
+        self.assertEqual(found[2],{0:"repeated"})
+
+    def test_sequential_folios_allow_small_baseline_drift_but_not_table_numbers(self):
+        def sample(first,height):
+            return [[line(n,7,str(value),height+n*.1,(289, height-8+n*.1,313,height+2+n*.1))]
+                    for n,value in enumerate(first)]
+        pages=sample((451,452,453,454),755)
+        found=classify_margins(pages,[800]*4)
+        self.assertEqual([found[n].get(7) for n in range(4)],["repeated"]*4)
+        for other in (sample((451,452,453,454),450),sample((451,456,453,457),755)):
+            self.assertFalse(any(classify_margins(other,[800]*4).values()))
+        # A first-page publishing notice shares the baseline and text line
+        # with the centered folio. Its right edge and page sequence agree.
+        pages[0]=[line(0,7,"978-1-000-0000 ©2025 IEEE451",755,(41,747,313,757))]
+        self.assertEqual(classify_margins(pages,[800]*4)[0],{7:"repeated"})
+        pages[0]=[line(0,7,"References 451",755,(41,747,313,757))]
+        self.assertFalse(classify_margins(pages,[800]*4)[0])
+
     def test_repeated_normalizes_numbers_and_whitespace_at_one_third(self):
         pages = [[line(0, 7, " Journal\t2025   page 9 ")],
                  [line(1, 4, "Journal 2026 page 10")], [], [], [], []]

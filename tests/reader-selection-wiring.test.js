@@ -53,6 +53,26 @@ function makeSelection() {
   };
 }
 
+{
+  const selection=makeSelection(), reader=makeReaderApi([]);
+  const context=makeContext({selection,reader});
+  context.ZoteroTranslateFilesAttachments={ TRANSLATED_ATTACHMENT_TAG:"babeldoc-for-zotero:translated",
+    TRANSLATED_TITLE_SUFFIX:"（中文译本）" };
+  context.Zotero.Items={get(id) {
+    return {deleted:id===3, isPDFAttachment:()=>id!==4,
+      isLinkedFileAttachment:()=>id>=5,
+      getField:()=>id===5||id===2?"Paper（中文译本）":"Paper",
+      hasTag:t=>id===1 && t==="babeldoc-for-zotero:translated"};
+  }};
+  const plugin=loadPlugin(context);
+  plugin.init({id:"id",version:"1.1.1pre2",rootURI:""});
+  const managed=selection.calls.init[0].isTranslated;
+  assert.equal(managed({itemID:1}),true);
+  assert.equal(managed({itemID:5}),true,"生成器已核对时，整理后丢失标签的链接译本仍可使用");
+  for (const id of [null,2,3,4,6]) assert.equal(managed({itemID:id}),false);
+  plugin.shutdown();
+}
+
 const PREFIX = "BabelDOC for Zotero: ";
 
 // 每行都是统一调试前缀后接一行可解析的 JSON。

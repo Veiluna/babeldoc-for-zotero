@@ -305,6 +305,7 @@ var ZoteroTranslateFilesImporter = (function () {
     importedAttachment,
     preexistingIDs,
     tagReady,
+    notifierQueue,
   ) {
     var liveAttachment = importedAttachment;
     var importedDateAdded = importedAttachment.dateAdded;
@@ -332,7 +333,8 @@ var ZoteroTranslateFilesImporter = (function () {
     for (var attempt = 0; attempt < MAX_REPLACEMENT_LOOKUPS; attempt++) {
       try {
         liveAttachment.addTag(attachmentRules.TRANSLATED_ATTACHMENT_TAG, 1);
-        await liveAttachment.saveTx();
+        if (notifierQueue) await liveAttachment.saveTx({ notifierQueue });
+        else await liveAttachment.saveTx();
         return liveAttachment;
       } catch (error) {
         // Rebuild Zotero's tag cache from the database before retrying a
@@ -402,16 +404,41 @@ var ZoteroTranslateFilesImporter = (function () {
     var endPendingImport = attachmentRules.beginTranslatedImport(original, translatedTitle);
     try {
       var preexistingCandidateIDs = await snapshotCandidateIDs(original);
+      // An organizer can replace an item immediately on its first add event.
+      // Publish this import's events together, after the tag has been saved.
+      var notifier = Zotero.Notifier;
+      var queue = tagReady && typeof notifier?.Queue === "function" &&
+        typeof notifier.commit === "function" ? new notifier.Queue() : null;
+      if (queue) importOptions.saveOptions = { notifierQueue: queue };
       // Always import a new attachment, even when the same title already exists under this parent.
       var translatedAttachment = await Zotero.Attachments.importFromFile(importOptions);
       if (!translatedAttachment) throw new Error("Zotero 未能创建译本附件。");
-      return await tagLiveAttachment(
-        original,
-        translatedTitle,
-        translatedAttachment,
-        preexistingCandidateIDs,
-        tagReady,
-      );
+      var live;
+      try {
+        live = await tagLiveAttachment(original, translatedTitle, translatedAttachment,
+          preexistingCandidateIDs, tagReady, queue);
+      } finally {
+        if (queue) {
+          try {
+            await notifier.commit(queue);
+          } catch (error) {
+            // The attachment is already saved. Never retry the import itself.
+            if (Zotero.debug) Zotero.debug("BabelDOC: attachment notification failed");
+          }
+        }
+      }
+      if (queue && !itemExists(live) && !live[TAG_WARNING_PROPERTY]) {
+        var replacement = await findReplacement(original, translatedTitle,
+          preexistingCandidateIDs, live.dateAdded);
+        // Check the actual tag. isTranslatedAttachment also considers the
+        // pending import reservation, which is still active here.
+        if (replacement?.hasTag?.(attachmentRules.TRANSLATED_ATTACHMENT_TAG)) return replacement;
+        if (replacement) {
+          return await tagLiveAttachment(original, translatedTitle, replacement,
+            preexistingCandidateIDs, tagReady);
+        }
+      }
+      return live;
     } finally {
       endPendingImport();
     }

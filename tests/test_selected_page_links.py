@@ -159,6 +159,32 @@ class SelectedPageLinks(unittest.TestCase):
             page.insert_text((50, 90), "Boruvka", fontname="CJK")
             self.assertEqual(links._anchor_match_candidates(page, anchor, page.rect), [])
 
+    def test_black_link_reflows_across_a_different_word_in_a_caption(self):
+        prefix, middle, tail = "https://example.org/", "list.php?type=2&", "id=12"
+        address = prefix + middle + tail
+        with fitz.open() as doc:
+            p = doc.new_page()
+            for text, x, y in (("(" + prefix, 135, 60), (middle + tail + ")", 32, 75)):
+                p.insert_text((x, y), text)
+                p.insert_link({"kind": fitz.LINK_URI, "uri": address, "from": p.search_for(text)[0]})
+            doc.save(self.source)
+        with fitz.open() as doc:
+            p = doc.new_page()
+            p.insert_text((32, 80), "Caption (")
+            p.insert_text((85, 80), prefix + middle)
+            p.insert_text((32, 95), tail + ") Results")
+            doc.save(self.out)
+        for _ in range(2):
+            stats = links.restore_links(str(self.source), str(self.out), {})
+            self.assertEqual(stats["restored"], 2)
+            with fitz.open(self.out) as doc:
+                page = doc[0]
+                boxes = [r["from"] for r in page.get_links() if r.get("uri") == address]
+                for text in ("Caption", "Results", prefix, middle, tail):
+                    r = page.search_for(text)[0]
+                    self.assertEqual(sum((r.tl + r.br)/2 in box for box in boxes),
+                                     int(text in address), text)
+
     def test_colored_superscript_is_not_a_larger_reference_or_part_of_a_word(self):
         with fitz.open() as doc:
             doc.new_page()

@@ -49,8 +49,8 @@ class Line:
     paragraphs: tuple[int, ...]
 
 
-MarginReason = Literal["tagged", "repeated"]
-"""页眉页脚判定依据：PDF 标签、跨页重复。追加内容流只作辅证，不是独立依据。"""
+MarginReason = Literal["tagged", "repeated", "vertical"]
+"""页边判定依据包括 PDF 标签、跨页重复、竖排出版标识。追加内容流只作辅证。"""
 
 ColumnBasis = Literal["jump", "tag", "single"]
 """全文认栏依据（2026-10-30 修订）：内容流回跳点、ColumnCount 结构标签、一栏。"""

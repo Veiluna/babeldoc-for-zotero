@@ -50,6 +50,15 @@ const newPrefix = "extensions.babeldoc-for-zotero.";
 const oldPrefix = "extensions.zotero-translate-files.";
 
 {
+  const on = { [newPrefix + "useCodex"]: true };
+  assert.equal(loadConfig(on).config.getSettings().codexParallel, true);
+  assert.equal(loadConfig(on).config.getSettings().useDirectML, false);
+  assert.equal(loadConfig({[newPrefix+"useDirectML"]:true}).config.getSettings().useDirectML,true);
+  assert.equal(loadConfig({ ...on, [newPrefix + "codexParallel"]: false }).config.getSettings().codexParallel, false);
+  assert.equal(loadConfig({ [newPrefix + "codexParallel"]: true }).config.getSettings().codexParallel, false);
+}
+
+{
   const secret = "private-migration-api-key";
   const oldValues = {
     [oldPrefix + "baseURL"]: "https://example.test/v1",

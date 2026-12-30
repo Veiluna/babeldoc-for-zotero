@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,9 @@ _DIRECTORY = str(Path(__file__).resolve().parent)
 if _DIRECTORY not in sys.path:
     sys.path.insert(0, _DIRECTORY)
 
-from ztf_split_types import MARGIN, SPANNING, Char, PageColumns
+from ztf_split_types import MARGIN, SPANNING, Char, DocumentColumns, PageColumns
 import ztf_timing as timing
+from ztf_pdf_text import compact_font_tables, compact_written_layer
 from ztf_figure_background import (
     build_plan,
     inject_background_sequence,
@@ -168,14 +170,26 @@ def _form_carriers(page, forms=None):
         if ref is not None and ref.xref_id in xobjects:
             calls.setdefault(ref.xref_id, []).append((index, form))
     carriers = {}
+    removed = {}
+    plan = remembered(page) if plan_objects_removed(page) else None
+    if plan:
+        for form in plan.selected_forms:
+            ref = getattr(getattr(form, "pdf_form_subtype", None), "pdf_xobj_form", None)
+            if ref is not None and ref.xref_id in calls:
+                removed.setdefault(ref.xref_id, []).append((None, form))
     for xref, entries in calls.items():
+        # Only recover order when the removed chart calls exactly account
+        # for the missing instances. They must not become live calls again.
+        if len(entries) < len(xobjects[xref]):
+            entries = entries + removed.get(xref, [])
         orders = [form.render_order for _, form in entries]
         if (len(entries) != len(xobjects[xref]) or None in orders
                 or len(set(orders)) != len(orders)):
             raise ValueError("form_carrier_order_unresolved")
         for (index, _), child in zip(sorted(entries, key=lambda entry: entry[1].render_order),
                                      sorted(xobjects[xref])):
-            carriers[index] = child
+            if index is not None:
+                carriers[index] = child
     return carriers
 
 
@@ -225,6 +239,21 @@ def _copy_il(value):
         elif hasattr(item, "__dict__") and not isinstance(item, type):
             pending.extend(vars(item).values())
     return copy.deepcopy(value, memo)
+
+
+def _single_page_flow(page, width, convert):
+    """A paper can return to full-width prose in its appendices."""
+    wide = 0
+    for p in page.pdf_paragraph:
+        if (not getattr(p,"box",None) or not getattr(p,"unicode","")
+                or getattr(p,"layout_label","") not in {"plain text","text","paragraph","paragraph_hybrid"}):
+            continue
+        x, _, right, _ = convert(p.box)
+        if x >= width*.48 and right-x > width*.15:
+            return False
+        if x < width*.4 and right > width*.6 and right-x > width*.53:
+            wide += 1
+    return wide>=3
 
 
 def _column_count_tag(pdf):
@@ -516,7 +545,9 @@ def _subset_variant_fonts(path, resources):
                 refs = _font_objects(pdf, root)
                 if refs:
                     kind, length = pdf.xref_get_key(refs[-1], "Length1")
-                    if kind == "int" and int(length) >= 2 * 1024 * 1024:
+                    # Western regular/bold/italic faces often occupy about
+                    # 500 KiB apiece even when only a few glyphs are used.
+                    if kind == "int" and int(length) >= 128 * 1024:
                         candidates.append((refs, int(length)))
             if not candidates:
                 return 0
@@ -541,6 +572,7 @@ def _subset_variant_fonts(path, resources):
                     count += 1
             if not count:
                 return 0
+            compact_font_tables(pdf,roots)
             with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".pdf", delete=False) as handle:
                 temporary = Path(handle.name)
             pdf.save(temporary, garbage=3, deflate=True)
@@ -554,39 +586,117 @@ def _subset_variant_fonts(path, resources):
             temporary.unlink(missing_ok=True)
 
 
+class _LayerFonts:
+    """Reuse only unpainted PDF resources, within one variant writer."""
+
+    def __init__(self, creator):
+        self.templates = {}
+        self.remaining = 64 * 1024**2
+        self.path = creator.original_pdf_path
+        self.mapper = creator.font_mapper
+
+    def _key(self, document):
+        if not callable(getattr(self.mapper, "get_used_font_ids", None)):
+            return None
+        return frozenset(self.mapper.get_used_font_ids(document) & self.mapper.fontid2fontpath.keys())
+
+    @contextmanager
+    def open(self, document):
+        import pymupdf
+
+        key = self._key(document)
+        page = document.page[0]
+        if key in self.templates:
+            data, fonts = self.templates[key]
+            with timing.call("ztf_split_variants.open_template[render_variants]",
+                             pymupdf.open, stream=data, filetype="pdf") as pdf:
+                # FontMapper appends the same PdfFont records to the page
+                # and to each form in this layer. Never share them across layers.
+                local = copy.deepcopy(fonts)
+                page.pdf_font.extend(local)
+                for form in page.pdf_xobject:
+                    form.pdf_font.extend(local)
+                _isolate_form_streams(page, pdf)
+                yield pdf
+            return
+        with timing.call("ztf_split_variants.open[render_variants]", pymupdf.open, self.path) as pdf:
+            if key is None:
+                # A mapper without font discovery can depend on the isolated
+                # forms. Keep its original initialization order.
+                _isolate_form_streams(page, pdf)
+                timing.call("ztf_split_variants.add_font[render_variants]",
+                            self.mapper.add_font, pdf, document)
+                yield pdf
+                return
+            if key:
+                first = len(page.pdf_font)
+                timing.call("ztf_split_variants.add_font[render_variants]",
+                            self.mapper.add_font, pdf, document)
+                if self.remaining and not pdf.is_repaired:
+                    self._save_template(pdf, key, page.pdf_font[first:])
+            # The original form dictionaries already contain the font
+            # resources. Clone them only after the shared template is sealed,
+            # leaving the new xrefs and CTMs private to this layer.
+            _isolate_form_streams(page, pdf)
+            yield pdf
+
+    def _save_template(self, pdf, key, fonts):
+        # Keep xrefs stable. Never include instructions written for one
+        # column in the template used to paint a different column.
+        try:
+            if Path(self.path).stat().st_size > self.remaining:
+                return
+            data = timing.call("ztf_split_variants.font_template[render_variants]",
+                               pdf.tobytes, garbage=0, no_new_id=True)
+            if len(data) <= self.remaining:
+                self.templates[key] = data, copy.deepcopy(fonts)
+                self.remaining -= len(data)
+            else:
+                self.remaining = 0
+        except (OSError, RuntimeError, ValueError):
+            # A template is optional; use the live per-layer document.
+            self.remaining = 0
+
+
 def render_variants(creator: Any, variants: tuple[Variant, ...], output_pdf: str,
-                    *, fix_generated_cmaps=None) -> None:
+                    *, fix_generated_cmaps=None, consume=False) -> None:
     """只复用 0.6.4 字体/内容流写出器，不调用 write，不重排、不改原文件。
 
-    每份变体重新打开解析用 PDF，避免共享 xref/Form 流被上一份变体改写；
-    保持原 page_number，隔离每次 Form 调用的流，恢复原页几何后整页复制。
-    浅复制 writer 复用已加载的 FontMapper；只替换副本的 docs，不影响随后 mono。
+    变体始终使用独立 PDF 和原页号。仅允许调用方交出本次分栏时已独立复制的
+    IL，默认隔离外部传入的页面。字体模板在本次写出结束时释放。
     """
     import pymupdf
     from babeldoc.format.pdf.document_il import il_version_1 as il
 
     config = creator.translation_config
+    fonts = _LayerFonts(creator)
     with pymupdf.open() as output:
         for variant in variants:
             config.raise_if_cancelled()
             # FontMapper.add_font 会往 IL 中追加字体，副本不得污染待交付的 IL。
-            document = il.Document(page=[_copy_render_page(variant.page)], total_pages=1)
-            with timing.call('ztf_split_variants.open[render_variants]',
-                             pymupdf.open, creator.original_pdf_path) as pdf:
-                _isolate_form_streams(document.page[0], pdf)
+            page_il = variant.page if consume else _copy_render_page(variant.page)
+            document = il.Document(page=[page_il], total_pages=1)
+            with fonts.open(document) as pdf:
                 # 0.6.4 add_font 的 xref/PdfFont 均按 doc/IL 局部创建；mapper 只读。
                 # 每份 writer 保留原配置/字体，docs 仍指向本次独立的 IL 副本。
                 writer = copy.copy(creator)
                 writer.docs = document
-                timing.call('ztf_split_variants.add_font[render_variants]',
-                            writer.font_mapper.add_font, pdf, document)
+                # The standalone variant writer can also run without the
+                # runner's class hook. Keep exactly one compaction per layer.
+                needs_compaction = (hasattr(pdf, "xref_length") and
+                                    not getattr(writer.update_page_content_stream, "_ztf_compact", False))
+                if needs_compaction:
+                    boundary = pdf.xref_length()
                 timing.call('ztf_split_variants.update_page_content_stream[render_variants]',
                             writer.update_page_content_stream, False, document.page[0], pdf, config)
+                if needs_compaction:
+                    compact_written_layer(pdf, document.page[0].page_number, boundary)
                 timing.call('ztf_split_variants.restore_media_box[render_variants]',
                             writer.restore_media_box, pdf, creator.mediabox_data)
                 number = document.page[0].page_number
                 if hasattr(pdf, "xref_get_key"):
-                    _drop_unused_forms(pdf[number])
+                    page = pdf[number]
+                    _drop_unused_forms(page)
                 timing.call('ztf_split_variants.insert_pdf[render_variants]',
                             output.insert_pdf, pdf, from_page=number, to_page=number,
                             links=False, annots=False, widgets=False)
@@ -667,7 +777,7 @@ def install(log: Callable[[dict], None], precompute_source=None, *, fix_generate
                         plan = None
                 entries.append((page, chars, lines, convert, figures,
                                 original.cropbox.width, original.cropbox.height,
-                                plan or build_plan(page, convert_box=convert)))
+                                plan or build_plan(page, convert_box=convert, source_page=original)))
         # classify_margins 按传入序列下标寻址，证据按真实源页号重映射。
         margins = classify_margins(
             [entry[2] for entry in entries], [entry[6] for entry in entries],
@@ -681,8 +791,11 @@ def install(log: Callable[[dict], None], precompute_source=None, *, fix_generate
         )
         source_entries=[]
         for index, (page, chars, lines, convert, figures, width, height, plan) in enumerate(entries):
+            local = document_columns
+            if document_columns.columns==2 and _single_page_flow(page,width,convert):
+                local = DocumentColumns(1, "single", None, ("full_width_page",))
             columns = detect_columns(page.page_number, width, height, lines,
-                                     margins[index], document_columns, figures)
+                                     margins[index], local, figures)
             source_entries.append({'source_page':page.page_number,'columns':columns.columns,
                 'basis':columns.basis,'gutters':columns.gutters,
                 'paragraph_column':columns.paragraph_column})
@@ -789,7 +902,7 @@ def install(log: Callable[[dict], None], precompute_source=None, *, fix_generate
             if variants:
                 try:
                     options = {"fix_generated_cmaps": fix_generated_cmaps} if fix_generated_cmaps else {}
-                    render_variants(creator, tuple(variants), str(temporary), **options)
+                    render_variants(creator, tuple(variants), str(temporary), consume=True, **options)
                     try:
                         resources = getattr(getattr(creator, "font_mapper", None), "fontid2fontpath", {})
                         count = timing.call("ztf_split_variants.subset[write]",

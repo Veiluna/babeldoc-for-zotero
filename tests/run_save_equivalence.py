@@ -104,8 +104,11 @@ def pdf_snapshot(path, *, include_layout=True):
     with fitz.open(path) as doc:
         layout = None
         if include_layout:
-            _, info = doc.xref_get_key(-1, 'Info')
-            layout = json.loads(doc.xref_get_key(int(info.split()[0]), 'ZTFSplitLayout')[1])
+            if __package__:
+                from .pdf_delivery_benchmark import layout_entry
+            else:
+                from pdf_delivery_benchmark import layout_entry
+            layout = json.loads(layout_entry(doc)[1])
         pages = []
         for page in doc:
             pixels = {}

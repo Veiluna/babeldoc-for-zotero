@@ -114,9 +114,9 @@ class PdfUnicodeTest(unittest.TestCase):
             with pymupdf.open(source) as doc:
                 raw, pixels = text(doc), doc[0].get_pixmap().samples
                 self.assertIn("\uf967", raw)
-                runner._reproduce_generated_cmaps(doc, {"Other.ttf"})
+                high_level.reproduce_cmap(doc, {"Other.ttf"})
                 self.assertEqual(text(doc), raw)
-                runner._reproduce_generated_cmaps(doc, {FONT.name})
+                high_level.reproduce_cmap(doc, {FONT.name})
                 with pymupdf.open(stream=doc.tobytes(), filetype="pdf") as fixed:
                     self.assertIn("不", text(fixed))
                     self.assertNotIn("\uf967", text(fixed))

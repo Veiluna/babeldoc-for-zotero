@@ -60,7 +60,20 @@ var ZoteroTranslateFiles = {
     var selection = ZoteroTranslateFilesReaderSelection;
     var plugin = this;
     try {
-      selection.init({ log: function (line) { plugin.debugLine(line); } });
+      selection.init({
+        log: function (line) { plugin.debugLine(line); },
+        isTranslated: function (reader) {
+          if (!reader.itemID) return false;
+          var item = Zotero.Items.get(reader.itemID);
+          if (!item || item.deleted || !item.isPDFAttachment()) return false;
+          var rules = ZoteroTranslateFilesAttachments;
+          if (item.hasTag(rules.TRANSLATED_ATTACHMENT_TAG)) return true;
+          // Some organizers replace the item with a linked PDF, dropping its tag.
+          // The caller also checks Producer. This fallback only affects reading.
+          return !!(item.isLinkedFileAttachment?.() &&
+            String(item.getField("title") || "").endsWith(rules.TRANSLATED_TITLE_SUFFIX));
+        },
+      });
       var attach = function (reader) {
         Promise.resolve(selection.attachToReader(reader)).catch(function (error) {
           plugin.logReaderSelection("attach_failed", error);

@@ -37,6 +37,9 @@ function makeHarness(options = {}) {
   const progressWindowSet = { add() {} };
   const formatValueCalls = [];
   const formatValueBase = options.formatValue || function (key, args) {
+    if (key === "babeldoc-for-zotero-progress-summary") {
+      return Promise.resolve("导出 " + args.elapsed + " · " + args.size);
+    }
     if (key === "babeldoc-for-zotero-progress-elapsed") {
       return Promise.resolve("（已用时 " + ((args && args.elapsed) || "") + "）");
     }
@@ -563,7 +566,8 @@ async function validatesSettingsBeforeStarting() {
     runner: { translate: async item => {
       once.push(item.id);
       Object.assign(subscription, {useCodex:false, apiKey:"key", baseURL:"https://example.test/v1", model:"paid"});
-      return { outputPath: "sample.pdf", codexUsage: { input: 12, output: 5 } };
+      return { outputPath: "sample.pdf", codexUsage: { input: 12, output: 5 },
+        outputBytes: 4559003, exportMs: 495695, logPath: "export.jsonl" };
     } },
   });
   jobs.items.set(1, {id:1});
@@ -572,6 +576,9 @@ async function validatesSettingsBeforeStarting() {
   await jobs.queue.onIdle();
   assert.deepEqual(once, [1], "订阅任务排队期间切换配置不能调用 API");
   assert.ok(jobs.progressWindows[0].texts.some(t => t.includes("Codex 输入 12 / 输出 5 token")));
+  await settleLocalization();
+  assert.match(jobs.progressWindows[0].text, /导出 8:15 · 4.56 MB/);
+  assert.match(jobs.progressWindows[0].text, /Codex 输入 12/);
   const failures = [];
   let runnerCalls = 0;
   const harness = makeHarness({

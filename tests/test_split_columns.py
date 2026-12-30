@@ -79,6 +79,32 @@ class DetectDocumentTests(unittest.TestCase):
 
 
 class DetectPageTests(unittest.TestCase):
+    def test_a_tall_formula_cannot_extend_a_caption_to_the_following_prose_rows(self):
+        # A superscript reaches up to the preceding caption, and the
+        # denominator touches the next line. Neither crosses the gutter.
+        caption=line(0,42,560,298)
+        tail=line(1,42,210,307,0)
+        top=replace(line(2,338,380,321),y0=297)
+        other=line(3,419,528,319,77)
+        prose=line(4,41,282,318,3)
+        body=line(5,41,287,329,3)
+        bottom=line(6,359,465,330)
+        y=detect_columns(0,600,800,[caption,tail,top,other,prose,body,bottom],{},DUAL)
+        self.assertEqual(dict(y.paragraph_column)[0],SPANNING)
+        self.assertEqual(y.line_column[2:],(1,1,0,0,1))
+        self.assertEqual(dict(y.paragraph_column)[3],0)
+
+    def test_normal_word_space_at_the_midpoint_does_not_split_a_single_caption(self):
+        chars=tuple(Char(i,i,0,x,90,x+5,100,"a",4)
+                    for i,x in enumerate([268,273,278,283,288,293,302,307,312,317,322,327]))
+        one=detect_columns(0,600,800,build_lines(0,chars),{},DUAL)
+        self.assertEqual(one.split_paragraphs,())
+        self.assertEqual(dict(one.paragraph_column)[4], SPANNING)
+        two=[replace(q,paragraph=5)if q.x0>300 else q for q in chars]
+        result=detect_columns(0,600,800,build_lines(0,two),{},DUAL)
+        self.assertEqual(result.paragraph_column,((4,0),(5,1)))
+        far=[replace(q,x0=q.x0+14,x1=q.x1+14)if q.x0>300 else q for q in chars]
+        self.assertEqual(detect_columns(0,600,800,build_lines(0,far),{},DUAL).split_paragraphs,(4,))
     def test_gap_across_midline_is_not_a_character_crossing(self):
         chars = (Char(0, 0, 0, 40, 90, 280, 100, 'a', 0),
                  Char(1, 1, 0, 320, 90, 560, 100, 'b', 1))

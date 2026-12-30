@@ -992,6 +992,47 @@ function performanceFixture() {
   return { ...f, win, doc, ctrl: view._findController, result, run: () => timer(), count: () => count };
 }
 
+test("带译本标记的单语 PDF 提前查找，但不改变选区、页签或分屏", async () => {
+  const f = performanceFixture();
+  f.module.shutdown();
+  f.reader.itemID = 15;
+  f.module.init({ isTranslated: reader => reader.itemID === 15 });
+  f.doc.getMetadata = async () => ({ info: { Producer: "BabelDOCv0.6.4_123_Translated" } });
+  const view = f.internal._primaryView, merge = view._mergeProcessedPageData;
+  const create = f.internal._createView, set = f.ctrl.setDocument;
+  const process = f.doc.getProcessedData;
+  assert.equal(await f.module.attachToReader(f.reader), true);
+  assert.equal(await f.module.attachToReader(f.reader), true);
+  assert.equal(f.ctrl._pdfDocument, f.doc);
+  assert.equal(f.ctrl.calls, 1);
+  assert.equal(f.internal._createView, create);
+  assert.equal(view._mergeProcessedPageData, merge);
+  assert.equal(f.win.count("pointerdown"), 0);
+  assert.equal(Object.hasOwn(f.doc, "getPageLabels2"), false);
+  const task = f.doc.getProcessedData();
+  f.run();
+  assert.equal(await task, f.result);
+  f.ctrl.setDocument(f.doc);
+  assert.equal(f.ctrl.calls, 1);
+  assert.equal(f.ctrl.setDocument, set);
+  f.module.shutdown();
+  assert.equal(f.doc.getProcessedData, process);
+});
+
+test("只有译本标记或只有文件生产者，不足以改动单语阅读器", async () => {
+  for (const [producer, tag] of [["BabelDOCv0.6.4_123_Translated", false],
+      ["Other", true], ["",true], ["BabelDOCv0.6.4", "failed"]]) {
+    const f=performanceFixture(), process=f.doc.getProcessedData;
+    f.module.shutdown();
+    f.module.init({isTranslated() { if (tag === "failed") throw Error("private"); return tag; }});
+    f.doc.getMetadata=async () => ({info:{Producer:producer}});
+    assert.equal(await f.module.attachToReader(f.reader), false);
+    assert.equal(f.ctrl.calls, 0);
+    assert.equal(f.doc.getProcessedData, process);
+    f.module.shutdown();
+  }
+});
+
 test("搜索提前就绪，同文档后台初始化不重置，换文档正常处理", async () => {
   const f = performanceFixture(), set = f.ctrl.setDocument;
   assert.equal(await f.module.attachToReader(f.reader), true);
@@ -1001,6 +1042,98 @@ test("搜索提前就绪，同文档后台初始化不重置，换文档正常�
   assert.equal(f.ctrl.setDocument, set);
   f.ctrl.setDocument(null);
   assert.equal(f.ctrl.calls, 2);
+  f.module.shutdown();
+});
+
+test("仅明确点击的相邻页内部链接即时定位，其他滚动和显式选项仍归阅读器处理", async () => {
+  const f=performanceFixture(),v=f.internal._primaryView;
+  const original=v.navigateToPosition=(position,options)=>[position,options];
+  const dest={pageIndex:10,rects:[[54,486,54,486]]};
+  const overlay={type:"internal-link",destinationPosition:dest};
+  const opts={block:"center", skipHistory:true};
+  v.pointerDownPosition={pageIndex:9};
+  v._getSelectableOverlay=()=>overlay;
+  assert.equal(await f.module.attachToReader(f.reader),true);
+  const [sent,applied]=v.navigateToPosition(dest,opts);
+  assert.equal(sent,dest);
+  assert.equal(applied.behavior,"instant");
+  assert.equal(applied.skipHistory,true);
+  assert.equal(opts.behavior,undefined);
+  const smooth={behavior:"smooth"};
+  assert.equal(v.navigateToPosition(dest,smooth)[1],smooth);
+  assert.equal(v.navigateToPosition({...dest},opts)[1],opts);
+  v.pointerDownPosition={pageIndex:1};
+  assert.equal(v.navigateToPosition(dest,opts)[1],opts);
+  v.pointerDownPosition={pageIndex:11};
+  overlay.type="citation";
+  assert.equal(v.navigateToPosition(dest,opts)[1],opts);
+  overlay.type="internal-link";
+  assert.equal(v.navigateToPosition(dest,opts)[1].behavior,"instant");
+  v.pointerDownPosition=null;
+  assert.equal(v.navigateToPosition(dest,opts)[1],opts);
+  assert.equal(v.navigateToPosition(dest)[1],undefined);
+  f.module.shutdown();
+  assert.equal(v.navigateToPosition,original);
+});
+
+test("远距离点击回收起始页后，第二次跳转、搜索和两栏选择仍然生效", async () => {
+  const f = performanceFixture(), v = f.internal._primaryView;
+  const dest = { pageIndex: 2, rects: [[35, 780, 35, 780]] };
+  f.win.PDFViewerApplication.pdfViewer = {
+    getPageView() { return { viewport: { convertToViewportPoint: (x, y) => [x, 780-y] } }; },
+  };
+  v.navigateToPosition = (p, o) => o;
+  v.pointerDownPosition = { pageIndex: 0 };
+  v._getSelectableOverlay = () => ({ type: "internal-link", destinationPosition: dest });
+  const native = v._mergeProcessedPageData;
+  await f.module.attachToReader(f.reader);
+  down(v, 52, 204);
+  v._setSelectionRanges([{ collapsed: true }]);
+  delete v._pdfPages[0];
+  v._pdfPages[2] = v._mergeProcessedPageData(2, page());
+  assert.notEqual(v._mergeProcessedPageData, native);
+  assert.equal(f.logs.length, 0);
+  assert.deepEqual(flags(v, 2), [false,false,false,false,true]);
+  assert.equal(v.navigateToPosition(dest, { block:"center" }).block, "start");
+  down(v, 600 + 355, 204);
+  assert.deepEqual(flags(v, 1).slice(0,2), [true,false]);
+  f.ctrl.setDocument(f.doc);
+  assert.equal(f.ctrl.calls, 1);
+  f.module.shutdown();
+  assert.equal(v._mergeProcessedPageData, native);
+});
+
+test("指向页顶的内部链接从目标页开始，正文、批注及显式定位沿用原行为", async () => {
+  const f = performanceFixture(), view = f.internal._primaryView;
+  const dest = { pageIndex: 24, rects: [[69.09, 792, 69.09, 792]] };
+  const link = { type: "internal-link", destinationPosition: dest };
+  f.win.PDFViewerApplication.pdfViewer = {
+    getPageView(i) {
+      assert.equal(i, dest.pageIndex);
+      return { viewport: { convertToViewportPoint: (x, y) => [x, 1.6 * (792 - y)] } };
+    },
+  };
+  view.navigateToPosition = (p, o) => o;
+  view.pointerDownPosition = { pageIndex: 0 };
+  view._getSelectableOverlay = () => link;
+  await f.module.attachToReader(f.reader);
+  const opts = { block: "center", skipHistory: true };
+  const top = view.navigateToPosition(dest, opts);
+  assert.equal(top.block, "start");
+  assert.equal(top.skipHistory, true);
+  assert.equal(opts.block, "center");
+  assert.equal(view.navigateToPosition({ ...dest }, opts), opts);
+  assert.equal(view.navigateToPosition(dest, { block: "nearest" }).block, "nearest");
+  assert.equal(view.navigateToPosition(dest, { ...opts, behavior: "smooth" }).block, "center");
+  dest.rects = [[45, 712, 45, 712]];
+  assert.equal(view.navigateToPosition(dest, opts), opts);
+  dest.rects = [[45, 785, 80, 792]];
+  assert.equal(view.navigateToPosition(dest, opts), opts);
+  dest.rects = [[45, 792, 45, 792]];
+  view.pointerDownPosition.pageIndex = 23;
+  const adjacent = view.navigateToPosition(dest, opts);
+  assert.equal(adjacent.block, "start");
+  assert.equal(adjacent.behavior, "instant");
   f.module.shutdown();
 });
 
@@ -1093,6 +1226,38 @@ test("插件退出释放待处理解析，原生搜索器可再次初始化", as
   assert.equal(f.win.count("scroll"), 0);
 });
 
+test("关闭译本时丢弃延迟的全文解析，不在页面卸载时启动后备任务", async () => {
+  const f = performanceFixture();
+  assert.equal(await f.module.attachToReader(f.reader), true);
+  f.doc.getProcessedData();
+  assert.equal(f.win.count("scroll"), 1);
+  f.outer.fire("unload");
+  assert.equal(f.outer.count("unload"), 0);
+  assert.equal(f.win.count("scroll"), 0);
+  assert.equal(f.count(), 0);
+  f.module.shutdown();
+});
+
+test("关闭阅读器后独立线程才返回错误时，只销毁任务，不在已关文档重新执行", async () => {
+  const f = separateWorkerFixture();
+  let started, fail;
+  const working = new Promise(resolve => { started = resolve; });
+  f.proxy.getProcessedData = () => new Promise((resolve, reject) => {
+    fail = reject;
+    started();
+  });
+  await f.module.attachToReader(f.reader);
+  f.doc.getProcessedData();
+  f.run();
+  await working;
+  f.outer.fire("unload");
+  fail(Error("terminated"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.destroyed(), 1);
+  assert.equal(f.count(), 0);
+  f.module.shutdown();
+});
+
 test("已有分栏页签与页面对应时，直接使用 PDF 页签，不提前读普通文档", async () => {
   for (const invalid of [false, true]) {
     const f = performanceFixture();
@@ -1111,6 +1276,39 @@ test("已有分栏页签与页面对应时，直接使用 PDF 页签，不提前
   }
 });
 
+test("分栏元数据恢复单精度边缘，保留相邻微小间隙", async () => {
+  const data = layout();
+  data.f32 = true;
+  data.pages[0].regions[0].r[2] = 288.00005;
+  data.pages[0].regions[1].r[0] = 288.00009;
+  const f = fixture({ info: { Custom: { ZTFSplitLayout:JSON.stringify(data) } } });
+  await f.module.attachToReader(f.reader);
+  const v=f.internal._primaryView;
+  const edge=Math.fround(288.00005);
+  assert.ok(edge>288.00005);
+  v._pdfPages[0].chars[0].rect=[278,200,286,210];
+  v._pdfPages[0].chars[1].rect=[289,200,296,210];
+  down(v,edge,209);
+  assert.deepEqual(flags(v).slice(0,2),[false,true]);
+  f.module.shutdown();
+});
+
+test("分栏阅读复用原稿附录重新编号的成对页签", async () => {
+  for (const last of ["1b", "2b"]) {
+    const f = performanceFixture();
+    const data = layout();
+    data.pages = [0,1,2].flatMap(src=>["a","b"].map(part=>({src,part,regions:[]})));
+    f.doc.getMetadata = async()=>({info:{Custom:{ZTFSplitLayout:JSON.stringify(data)}}});
+    const labels=["1a","1b","2a","2b","1a",last];
+    f.doc.numPages = labels.length;
+    f.doc.getPageLabels = async()=>labels;
+    f.doc.getPageLabels2 = async()=>["infer"];
+    await f.module.attachToReader(f.reader);
+    assert.deepEqual(await f.doc.getPageLabels2(),last==="1b"?labels:["infer"]);
+    f.module.shutdown();
+  }
+});
+
 test("没有划词时合并页面不逐字遍历跨窗口对象", async () => {
   const f = fixture();
   const v = f.internal._primaryView;
@@ -1120,6 +1318,50 @@ test("没有划词时合并页面不逐字遍历跨窗口对象", async () => {
   assert.equal(v._mergeProcessedPageData(0, data), data);
   assert.equal(reads, 0);
   f.module.shutdown();
+});
+
+test("单语只复用完整的连续期刊页码，默认和混排页码保留原生推断", async () => {
+  for (const labels of [["73","74","75"],["1","2","3"],["i","ii","1"],
+    ["41","42","44"],["10","11"],["07","08","09"],null]) {
+    const f = performanceFixture();
+    f.module.shutdown();
+    f.module.init({isTranslated:()=>true});
+    f.doc.numPages = 3;
+    f.doc.getMetadata = async () => ({info:{Producer:"BabelDOCv0.6.4_1_Translated"}});
+    f.doc.getPageLabels = async () => labels;
+    let calls = 0;
+    const native = f.doc.getPageLabels2 = async () => {calls++;return ["native"]};
+    assert.equal(await f.module.attachToReader(f.reader),true);
+    const reused = labels?.[0] === "73";
+    assert.deepEqual(await f.doc.getPageLabels2(),reused?labels:["native"]);
+    assert.equal(calls,reused?0:1);
+    assert.equal(f.doc.getPageLabels2,native);
+    f.module.shutdown();
+  }
+});
+
+test("没有内置页签时让独立线程执行原生推断，回收副本且保留原始页码", async () => {
+  for (const outcome of ["ok","incomplete","error","unsupported"]) {
+    const f = separateWorkerFixture();
+    f.module.shutdown();
+    f.module.init({isTranslated:()=>true});
+    f.doc.getMetadata = async () => ({ info: { Producer: "BabelDOCv0.6.4_1_Translated" } });
+    f.doc.getPageLabels = async () => null;
+    let calls=0;
+    const native = f.doc.getPageLabels2=async () => {calls++;return ["fallback"]};
+    if (outcome!=="unsupported") f.proxy.getPageLabels2=async () => {
+      if (outcome==="error") throw new Error("not available");
+      return outcome==="ok"?["41","42"]:["41"];
+    };
+    assert.equal(await f.module.attachToReader(f.reader),true);
+    assert.deepEqual(await f.doc.getPageLabels2(),outcome==="ok"?["41","42"]:["fallback"]);
+    assert.equal(f.doc.getPageLabels2,native);
+    assert.equal(calls,outcome==="ok"?0:1);
+    assert.equal(f.loads(),1);
+    assert.equal(f.destroyed(),1);
+    f.module.shutdown();
+    assert.equal(f.destroyed(),1);
+  }
 });
 
 test("冻结元数据与左下原点坐标，四类起点及跨页隔离", async () => {
@@ -1305,6 +1547,19 @@ for (const bad of ["{secret invalid json", { v: 2, pages: [] }, { v: 1, pages: [
     f.module.shutdown();
   });
 }
+
+test("旧版文件中零宽控制字不取消其他页的两栏选择", async () => {
+  const data = layout();
+  data.pages[1].regions.push({ k:"en", r:[210,625,210,636] });
+  const f=fixture({ info:{ Custom:{ ZTFSplitLayout:JSON.stringify(data) }}});
+  assert.equal(await f.module.attachToReader(f.reader),true);
+  const v=f.internal._primaryView;
+  down(v,52,208);
+  assert.deepEqual(flags(v).slice(0,2),[false,true]);
+  down(v,952,208);
+  assert.deepEqual(flags(v,1).slice(0,2),[true,false]);
+  f.module.shutdown();
+});
 
 test("空区域回退页不改变原生隔离；点击正文外恢复原标记", async () => {
   const data = layout();

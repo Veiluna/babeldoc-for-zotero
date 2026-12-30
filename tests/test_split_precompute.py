@@ -52,6 +52,10 @@ class PrecomputeTests(SplitComposeFixture, unittest.TestCase):
                     self.assertEqual(status['reason'], {'hit':'hit','crash':'worker_failed','timeout':'timeout',
                         'low_memory':'low_memory','fingerprint':'fingerprint_mismatch'}[mode])
                     self.assertEqual(status['hit'], mode=='hit')
+                    if mode == 'fingerprint':
+                        self.assertEqual(status['changed'], ['paragraphs'])
+                    else:
+                        self.assertNotIn('changed', status)
 
     def _parent_termination(self, completed):
         import subprocess

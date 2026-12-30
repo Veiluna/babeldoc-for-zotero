@@ -99,6 +99,11 @@ try {
   }
   const meta = await doc.getMetadata();
   report.split = !!meta.info.Custom?.ZTFSplitLayout;
+  if (report.split) {
+    const serialized = meta.info.Custom.ZTFSplitLayout;
+    report.splitDigest = hash(serialized);
+    report.splitPages = JSON.parse(serialized).pages.length;
+  }
   report.pdf = hash(raw);
   if (reference && reference.pdfHash !== report.pdf) throw new Error("核对清单与 PDF 不匹配");
 } finally {

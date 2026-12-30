@@ -7,7 +7,6 @@ import copy
 import datetime
 import functools
 import hashlib
-import itertools
 import html
 import importlib.metadata
 import importlib.util
@@ -24,6 +23,7 @@ import time
 import traceback
 import unicodedata
 from collections import Counter
+from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -74,7 +74,7 @@ _FORMULA_PLACEHOLDER_RE = re.compile(r"\{\s*v\s*(?P<id>\d+)\s*\}", re.I)
 _REFERENCE_HEADING_RE = re.compile(
     # Section numbers may be Arabic ("7."), Roman ("VIII.", "VII") or a letter ("A.").
     r"^\s*(?:(?:\d+(?:\.\d+)*|[IVXLCDM]{1,8}|[A-Z])\s*[.)]?\s*)?"
-    r"(?:references|bibliography|works\s+cited|参考文献|文献目录)\s*[:.]?\s*$",
+    r"(?:references(?:\s+(?:and|&)\s+notes)?|bibliography|works\s+cited|参考文献|文献目录)\s*[:.]?\s*$",
     re.I,
 )
 _REFERENCE_LAYOUT_RE = re.compile(r"reference|bibliograph", re.I)
@@ -83,10 +83,17 @@ _REFERENCE_END_LAYOUT_RE = re.compile(
 )
 # Section number prefix shared by start and end headings: "7.", "VIII.", "A.".
 _SECTION_NUMBER_PREFIX = r"(?:(?:\d+(?:\.\d+)*|[IVXLCDM]{1,8}|[A-Z])\s*[.)]?\s+)?"
+_POST_REFERENCE_SECTION = re.compile(
+    _SECTION_NUMBER_PREFIX +
+    r"(?:(?:online |materials and |experimental )?methods|data availability(?: statement)?|"
+    r"code availability|author contributions|funding|competing interests|ethics declarations|"
+    r"supporting information)\s*[:.]?",re.I,
+)
 _REFERENCE_END_HEADING_RE = re.compile(
     r"^\s*" + _SECTION_NUMBER_PREFIX
     + r"(?:(?:appendix|appendices)(?:\s+[A-Z0-9一二三四五六七八九十]+)?(?:\s*[:.\-–—]?\s*[^\r\n]{0,120})?"
-    r"|(?:acknowledgments?|acknowledgements?|author biographies|about the authors?|"
+    r"|(?:supplement(?:ary|al)?\s+(?:materials?|information|results|methods)|"
+    r"acknowledgments?|acknowledgements?|author biographies|about the authors?|"
     r"biograph(?:y|ies)|附录|致谢|作者简介)(?:\s+[A-Z0-9一二三四五六七八九十]+)?\s*[:.]?)\s*$",
     re.I,
 )
@@ -224,6 +231,9 @@ def _install_figure_background_hook(
                     "ztf_body_layout"
                 ).repeated_text_backgrounds(getattr(document, "page", ()) or (), source)
             body_layout = _load_helper("ztf_body_layout")
+            folios = body_layout.separate_caption_folios(getattr(document, "page", ()) or ())
+            if folios:
+                _write_job_log(request_state, {"event":"caption_folios_separated","count":folios},api_key)
             for page in getattr(document, "page", ()) or ():
                 stops = body_layout.join_detached_stops(page)
                 if stops:
@@ -243,16 +253,31 @@ def _install_figure_background_hook(
                         "event": "caption_fragments_joined", "page": page.page_number + 1,
                         "fragments": joined,
                     }, api_key)
+                fixed_examples = body_layout.split_labeled_examples(page)
+                if fixed_examples:
+                    request_state.setdefault("example_value_ids", set()).update(fixed_examples)
+                    _write_job_log(request_state, {
+                        "event": "literal_examples_preserved", "page": page.page_number+1,
+                        "count": len(fixed_examples),
+                    }, api_key)
+                notes = body_layout.split_numbered_notes(page)
+                if notes:
+                    _write_job_log(request_state, {
+                        "event": "numbered_notes_separated", "page": page.page_number + 1,
+                        "count": notes,
+                    }, api_key)
                 plan = helper.remembered(page)
                 if plan is None:
                     convert = None
+                    source_page = None
                     if source is not None and 0 <= int(page.page_number) < len(source):
-                        matrix = source[int(page.page_number)].transformation_matrix
+                        source_page = source[int(page.page_number)]
+                        matrix = source_page.transformation_matrix
 
                         def convert(box, _matrix=matrix):
                             return tuple(pymupdf.Rect(box.x, box.y, box.x2, box.y2) * _matrix)
 
-                    plan = helper.build_plan(page, convert_box=convert,
+                    plan = helper.build_plan(page, convert_box=convert, source_page=source_page,
                                              background_ids=request_state.get("body_background_forms"))
                     original_texts = {
                         id(p): getattr(p, "unicode", "")
@@ -330,63 +355,6 @@ def _figure_background_source_pages(
             for index in range(len(source))
             if translation_config.should_translate_page(index + 1)
         ]
-
-
-def _inject_figure_backgrounds(
-    state: dict[str, Any], request_state: dict[str, Any], api_key: str
-) -> None:
-    """对 state.result 指向的 mono 注入底图；失败时取消缺图产物的交付。"""
-    plans = request_state.get("figure_background_plans") or {}
-    output_pdf = str(state.get("result") or "")
-    source_pdf = _argument_value(sys.argv, "--files")
-    if request_state.get("figure_background_skipped"):
-        return
-    if not plans or not output_pdf or not source_pdf or not os.path.isfile(output_pdf):
-        _write_job_log(
-            request_state,
-            {"event": "figure_background", "skipped": "missing_path", "count": 1},
-            api_key,
-        )
-        return
-    helper = _figure_background_helper()
-    if getattr(helper, "was_injected", lambda _path: False)(output_pdf):
-        _write_job_log(
-            request_state,
-            {"event": "figure_background", "injected": 0,
-             "skipped": "already_injected", "count": 1},
-            api_key,
-        )
-        return
-    try:
-        import pymupdf
-
-        with pymupdf.open(output_pdf) as output:
-            output_count = len(output)
-        page_numbers = _figure_background_source_pages(
-            source_pdf, request_state.get("figure_background_config"), output_count
-        )
-        changed = helper.inject_backgrounds(
-            output_pdf, source_pdf, plans, page_numbers=page_numbers
-        )
-        request_state["figure_background_injected"] = True
-        _write_job_log(
-            request_state,
-            {"event": "figure_background", "injected": int(changed),
-             "source_pages": len(page_numbers)},
-            api_key,
-        )
-    except Exception as error:
-        _write_job_log(
-            request_state,
-            {"event": "figure_background_error", "stage": "mono",
-             "error": log_safe_error(error, api_key), "count": 1},
-            api_key,
-        )
-        # 图表已从 IL 移除，不能把缺图的产物作为成功结果交付。
-        state["result"] = ""
-        state["dual_result"] = ""
-        state["error"] = "图表底图写入失败，无法交付完整 PDF。"
-        state["error_kind"] = "figure_background"
 
 
 def _diagnostics_enabled() -> bool:
@@ -529,7 +497,7 @@ def _paragraph_layout_snapshot(
 
 
 def _split_source_snapshot(document: Any) -> dict[int, dict[str, Any]]:
-    """在排版改写段落框之前，记录全部段落的原文框（供分栏规划使用）。
+    """在排版改写段落和独立公式前，记录本轮识别的原文框。
 
     与 _paragraph_layout_snapshot 不同，这里不跳过 Form XObject 中的段落：
     有些 PDF（例如整页正文都放在 XObject 里的期刊排版）若跳过它们，版面 JSON
@@ -538,10 +506,11 @@ def _split_source_snapshot(document: Any) -> dict[int, dict[str, Any]]:
     """
     snapshots: dict[int, dict[str, Any]] = {}
     for page in getattr(document, "page", ()) or ():
-        for paragraph in getattr(page, "pdf_paragraph", ()) or ():
-            box = _il_box_to_text_box(getattr(paragraph, "box", None), page)
-            if box is not None:
-                snapshots[id(paragraph)] = {"source_box": box}
+        for group in ("pdf_paragraph", "page_layout"):
+            for item in getattr(page, group, ()) or ():
+                box = _il_box_to_text_box(getattr(item, "box", None), page)
+                if box is not None:
+                    snapshots[id(item)] = {"source_box": box}
     return snapshots
 
 
@@ -648,10 +617,11 @@ def _split_layout_pages(
             if box is None:
                 skips["invalid_layout_box"] += 1
                 continue
-            layouts.append({
-                "box": box,
-                "class": str(getattr(layout, "class_name", "") or ""),
-            })
+            source = snapshots.get(id(layout), {}).get("source_box", box)
+            item = {"box": source, "class": str(getattr(layout, "class_name", "") or "")}
+            if box != source:
+                item["output_box"] = box
+            layouts.append(item)
         pages.append({
             "index": page_index + page_offset,
             "width": round(width, 3),
@@ -854,6 +824,15 @@ def _complete_fragment_ending(left: str, right: str) -> tuple[str, str]:
     on the next page can lose it or add a second, unrelated comparison.
     Only move plain text, never a placeholder, a reference or an entire item.
     """
+    # A discretionary break can strand the suffix and its short function
+    # name at the next column. Translate that final clause once, together.
+    word = re.search(r"(?<![\w-])[a-z]{3,}[-\u00ad]\s*$",left)
+    if word:
+        tail = re.match(
+            r"^\s*((?:tions?|sions?|ments?|ness|ances?|ences?|ities|ability)"
+            r"(?:,\s*[A-Za-z]\([A-Za-z0-9_, ]{1,20}\))?\.)\s+(?=[A-Z])",right)
+        if tail and len(tail[1])*3 <= len(left) and len(right[tail.end():].strip()) >= 20:
+            return left.rstrip()[:-1]+tail[1],right[tail.end():]
     if not re.search(r"[a-z]\s*$", left):
         return left, right
     tail = re.match(
@@ -1148,6 +1127,8 @@ def create_completion_adapting(
             })
             if request_state.get("subscription"):
                 record.update(engine="codex", requested_model=request_state["subscription_model"],
+                              wire_rows=getattr(response, "wire_rows", None),
+                              bound_rows=getattr(response, "bound_rows", None),
                               cached_input_tokens=getattr(usage, "prompt_cache_hit_tokens", None),
                               token_param=None, max_output_tokens=None)
                 record.pop("items", None)
@@ -1479,6 +1460,8 @@ def _canonical_placeholder_token(token: str) -> str:
 
 def _normalized_verbatim_parts(text: str) -> tuple[tuple[str, str], ...]:
     """Normalize whitespace and BabelDOC placeholders for an echo comparison."""
+    if re.fullmatch(r"[A-Z]{2,6}：", text.strip()):
+        text = text.replace("：", ":")
     parts: list[tuple[str, str]] = []
     start = 0
     for match in _PLACEHOLDER_TOKEN_RE.finditer(text):
@@ -1511,7 +1494,12 @@ _CJK_WORD_GAP_RE = re.compile(
 )
 
 
-def _normalize_translated_punctuation(text: Any, paragraph: Any = None) -> Any:
+def _technical_spacing(text: str) -> str:
+    """Restore a missing word break before a capitalised unit, e.g. billionFLOPs."""
+    return re.sub(r"(?<=\d)(\s*(?:million|billion))(?=[A-Z]{2,}s?(?![A-Za-z]))", r"\1 ", text)
+
+
+def _normalize_translated_punctuation(text: Any, paragraph: Any = None, translate_input: Any = None) -> Any:
     """Remove an English comma left before Chinese punctuation.
 
     The model sometimes returns "[0, 1], ；" / "[0, 1], ，": the bracket keeps
@@ -1521,8 +1509,40 @@ def _normalize_translated_punctuation(text: Any, paragraph: Any = None) -> Any:
     """
     if not isinstance(text, str) or not text:
         return text
-    normalized = _CJK_PUNCT_AFTER_COMMA_RE.sub(r"\2", text)
+    normalized = _CJK_PUNCT_AFTER_COMMA_RE.sub(r"\2", _technical_spacing(text))
+    normalized = re.sub(r"、\s*，|，\s*、", "，", normalized)
     normalized = _DUPLICATE_CJK_PUNCT_RE.sub(r"\1", normalized)
+    if (translate_input and normalized.startswith("{v")
+            and getattr(paragraph, "layout_label", "") in {"abandon", "footnote", "page_footnote"}):
+        # The source article separates the superscript from the value.
+        # Chinese can omit that article, making a copied note read as 795%.
+        note = re.match(r"^(\{v\d+\})\s*(?:The|At|In|From|For)\s+"
+                        r"(\d+(?:\.\d+)?%|(?:19|20)\d{2}\b)",
+                        getattr(translate_input, "unicode", "") or "", re.I)
+        if note and normalized.startswith(note[1]+note[2]):
+            normalized = note[1] + " " + normalized[len(note[1]):]
+    if translate_input and "为" in normalized:
+        # Distinguish a parameter setting from its result. Only repair the
+        # exact same number and formula token proved by the original clause.
+        original = getattr(paragraph, "unicode", "") or ""
+        prompt = getattr(translate_input, "unicode", "") or ""
+        condition = r"(?<![\d.,])(\d+(?:\.\d+)?)\s+for\s+(?:the\s+)?"
+        settings = set(re.findall(condition + r"[A-Za-z]\s*=\s*\d", original, re.I))
+        if settings:
+            for number, token in re.findall(condition + r"(\{v\d+\})", prompt, re.I):
+                if number in settings:
+                    normalized = re.sub(re.escape(token)+r"\s*(?=为\s*"+re.escape(number)+r"(?!\d|\.\d))",
+                                        token+"时", normalized)
+    if "。" in normalized and re.search(r"\d", normalized):
+        original = _ANY_STYLE_TAG_RE.sub("", getattr(paragraph, "unicode", "") or "")
+        decimal_values = set(re.findall(r"(?<![\d.])\d+\.\d+(?!\d)", original))
+        if decimal_values:
+            tags = r"(?:</?style\b[^>]*>)*"
+            def decimal_point(match):
+                if match[1] + "." + match[2] in decimal_values:
+                    return match[0].replace("。", ".")
+                return match[0]
+            normalized = re.sub(rf"(?<![\d.])(\d+){tags}。{tags}(\d+)(?!\d)", decimal_point, normalized)
     if "<style" in normalized:
         # The link carries the styled label. Keep it when an unstyled copy
         # has been added in the translation of the surrounding sentence.
@@ -1537,6 +1557,12 @@ def _normalize_translated_punctuation(text: Any, paragraph: Any = None) -> Any:
             r"(?P<styled><style\b[^>]*>(?P=label)</style>\s*(?:<style\b[^>]*>)?(?P<n>\d+))",
             restore_label, normalized)
     if getattr(paragraph, "layout_label", "") in {"figure_caption", "table_caption", "table_title"}:
+        roman = re.match(r"^\s*(?:table|fig(?:ure)?\.?)\s+([IVXLCDM]+)\b",
+                         getattr(paragraph, "unicode", "") or "", re.I)
+        if roman:
+            normalized = re.sub(
+                r"^(\s*(?:<style\b[^>]*>)?[图表]\s*"+roman[1]+r"(?:</style>)?)(?=[A-Za-z0-9\u3400-\u9fff])",
+                r"\1：", normalized)
         title = re.match(r"^\s*(fig(?:ure)?\.?|table)\s*(\d+)\s*[:：.]",
                          getattr(paragraph, "unicode", "") or "", re.I)
         if title:
@@ -1544,6 +1570,11 @@ def _normalize_translated_punctuation(text: Any, paragraph: Any = None) -> Any:
             tags = r"(?:\s|</?style\b[^>]*>)*"
             normalized = re.sub(
                 rf"^({tags}{label})[。.](?={tags}{title[2]}(?!\d))", r"\1", normalized)
+            visible = _ANY_STYLE_TAG_RE.sub("", normalized).lstrip()
+            if (re.match(r"^[\u3400-\u9fff]", visible)
+                    and not re.match(r"^[图表]\s*[.。]?\s*\d", visible)
+                    and not re.search(rf"[图表]\s*{title[2]}(?!\d)", visible)):
+                normalized = f"{label} {title[2]}：" + normalized
     # Models sometimes keep English word spaces throughout a Chinese line.
     # Preserve numeric units, western names, tabs and deliberate wide gaps.
     return _CJK_WORD_GAP_RE.sub(r"\g<end>", normalized)
@@ -1555,10 +1586,11 @@ def _apply_translation_output(
     writeback: Any,
     *,
     model_output: Any = None,
+    kept_verbatim: bool = False,
 ) -> tuple[str, Any]:
     """Skip BabelDOC writeback for a canonical echo; otherwise apply it."""
     comparison_output = translated if model_output is None else model_output
-    if _is_verbatim_output(source, comparison_output):
+    if kept_verbatim or _is_verbatim_output(source, comparison_output):
         return "kept_verbatim", False
     return "translated", writeback()
 
@@ -1748,6 +1780,9 @@ def _verbatim_identifier_like(text: str) -> bool:
 
 def _title_verbatim_allowed(text: str) -> bool:
     """已识别标题只允许缩写/标识符/专名原样返回。"""
+    if re.fullmatch(r"[A-Z]\.\s+[A-Z][A-Z0-9]{1,12}(?:[-‐‑–][A-Z0-9]{2,12})+",
+                    _ANY_STYLE_TAG_RE.sub("", text or "").strip()):
+        return True
     plain = _PLACEHOLDER_TOKEN_RE.sub(" ", text or "").strip()
     if not plain:
         return False
@@ -1773,6 +1808,9 @@ def _title_verbatim_allowed(text: str) -> bool:
             return True  # BERT-based, CIC-IDS
         if re.match(r"[A-Z][a-z]+[A-Z]", token):  # ChangeMamba
             return True
+        if (re.fullmatch(r"[A-Z][A-Za-z]{2,14}", token) and
+                sum(c.isupper() for c in token) >= 3 and any(c.islower() for c in token)):
+            return token.casefold() not in _TRANSLATABLE_TITLE_WORDS
         if token.casefold() in _NAME_CONNECTORS:  # Transactions on …
             return True
         return False
@@ -2059,11 +2097,159 @@ def _is_publisher_masthead(paragraph: Any, page_index: int) -> bool:
     )
 
 
+def _literal_training_example(text: str) -> bool:
+    """Preserve literal model inputs and timestamped log records."""
+    value = (text or "").strip()
+    # The layout model can group several physical code lines into one
+    # paragraph. Require multiple syntax markers, never a lone function call.
+    if (re.match(r"from\s+\w+(?:\s*\.\s*\w+)*\s+import\s*\(",value)
+            and len(re.findall(r"\b\w+\s*=\s*[\w.]+\s*\(",value)) >= 2):
+        return True
+    if (re.match(r"\w+\s*\([\w, ]*\)\s*#",value)
+            and len(re.findall(r"\b\w+\s*\([\w, ]*\)\s*#",value)) >= 2):
+        return True
+    if value.startswith(("(cid:", "•")):
+        rows = [v for v in re.split(r"(?:\(cid:\d+\)|•)\s*",value) if v.strip()]
+        syntax = r"[\w.]+\s*\([^)]+\)+\s*:\s*\w+\s+(?:[=~]|BY\b|(?:\w\s+){2,}\w#\w)"
+        if len(rows) >= 2 and all(re.match(syntax,v) for v in rows):
+            return True
+    # A symbol sequence, an optimisation objective, or a worked numerical
+    # equality is already complete. Only accept a whole expression so that
+    # the explanation in the surrounding paragraph always gets translated.
+    if re.fullmatch(r"(?:[A-Z]\d?\s*:\s*\[(?:[A-Z]\s+){2,}[A-Z]\]\s*){2,}",value):
+        return True
+    if re.fullmatch(r"(?:\d+\s+)?[A-Za-z]\(\d+\s*,\s*\d+\)\s*=\s*"
+                    r"[\d !()/*+.,−-]+\s*=\s*\d+\.?", value):
+        return True
+    if re.fullmatch(r"[A-Za-z][\w-]*(?:\([\w,]+\))?\s*=\s*arg(?:max|min)[a-z]?\s+"
+                    r"(?:[a-z]\s+)?[A-Za-z][\w-]*\([\w,\s]+\)\.?",value):
+        return True
+    if (value.startswith("IF ") and re.search(r"\b[A-Za-z][\w-]*\s*\(", value)
+            and re.search(r"\bTHEN\s+[A-Z][A-Z_]*\s*;?$", value)):
+        return True
+    if (re.match(r"^Input\s*:", value, re.I) and re.search(r"\bOutput\s*:", value, re.I)
+            and len(re.findall(r"\b\d{1,2}\s*:", value)) >= 3
+            and re.search(r"\bend\s*(?:for|if|while)\b", value, re.I)):
+        return True
+    url = r"https?://[A-Za-z0-9.-]+(?:/[^\s]*)?"
+    if re.fullmatch(rf"(?:\d{{1,3}}\s*)?{url}(?:\s+(?:and|or|&)\s+{url})*", value, re.I):
+        return True
+    if re.fullmatch(r"doi\s*[:：]\s*10\.\d{4,9}/[-._;()/:A-Z0-9]+", value, re.I):
+        return True
+    if re.fullmatch(r"\d\d:\d\d:\d\d\.\d{3,9}\s*IP\s+(?:\d{1,3}\.){3}\d{1,3}[^\r\n]{1,600}", value):
+        return True
+    if re.fullmatch(
+        r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d+)?\s+"
+        r"(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+[\w$]+(?:\.[\w$]+)+:\s+[^\r\n]{1,450}",
+        value, re.ASCII,
+    ):
+        return True
+    return bool(re.fullmatch(
+        r"(?:Input\s*=\s*\[[A-Z_]+\][^=]{1,500}\[[A-Z_]+\]\s*"
+        r"(?:Label|Output)\s*=\s*[\w-]+\s*)+",
+        value, re.ASCII,
+    ))
+
+
+def _download_sheet(document: Any) -> set[int]:
+    """Recognize a publisher download sheet only if the paper title repeats."""
+    pages = getattr(document, "page", ())
+    if len(pages) < 2:
+        return set()
+    rows = [(p, " ".join((getattr(p, "unicode", "") or "").split()))
+            for p in getattr(pages[0], "pdf_paragraph", ())]
+    if not (any(re.search(r"\bdoi/10\.\d{4,9}/", line, re.I) for _, line in rows)
+            and any(re.match(r"PDF Download\b", line, re.I) for _, line in rows)
+            and any("bibtex" in line.lower() for _, line in rows)):
+        return set()
+
+    def normalized(value):
+        return re.sub(r"\W+", "", unicodedata.normalize("NFKC", value).casefold())
+
+    first = normalized(" ".join(line for _, line in rows))
+    titles = (normalized(getattr(p, "unicode", "") or "")
+              for p in getattr(pages[1], "pdf_paragraph", ())[:5]
+              if _normalized_layout_label(_paragraph_layout_label(p)) == "title")
+    if not any(len(t) >= 20 and t in first for t in titles):
+        return set()
+    metadata = re.compile(r"^(?:Latest updates:|PDF Download\b|Citation in BibTeX format\b|"
+                          r"Open Access Support provided by:|Published:\s+\d{1,2}\s+)", re.I)
+    return {id(p) for p, line in rows if len(line) < 450 and metadata.match(line)}
+
+
+def _numbered_contributors(text):
+    """Recognize a cover byline or list of offices without swallowing prose."""
+    if not text or len(text)>6000 or not re.search(r"[∗†‡¶*]|\d",text):
+        return False
+    # Detached combining marks otherwise look like the start of an ordinary
+    # lower-case word. Normalize only for identification, never for output.
+    value = re.sub(r"\s*[\u02B0-\u036f]+(?:\s*(?=[a-z]))?","",
+                   unicodedata.normalize("NFKD",text)).strip()
+    if any(word not in _BYLINE_JOINERS and word!="der" for word in _ordinary_english_words(value)):
+        return False
+    if (re.match(r"^[∗†‡¶*]\s*[A-Z]",value) and _AFFILIATION_RE.search(value)
+            and "," in value and len(value)<250):
+        return True
+    numbers = re.findall(r"(?<!\d)(\d{1,2})(?=\s*[A-Z])",value)
+    if (numbers[:4]==["1","2","3","4"] and len(_AFFILIATION_RE.findall(value))>=3
+            and (_EMAIL_EVIDENCE_RE.search(value) or len(numbers)>=6)):
+        return True
+    keys = re.findall(r"(?<=[a-z]),?\d{1,2}(?:,\d{1,2})*(?=$|[,\s∗†‡¶*])",value)
+    return (len(keys)>=3 and len(re.findall(r"\b[A-Z][A-Za-z’-]+",value)) >= len(keys)*2
+            and (any("," in v[1:] for v in keys) or re.search(r"[∗†‡¶*]",value) is not None))
+
+
 def _is_first_page_author_block(paragraph: Any, page_index: int) -> bool:
     if page_index != 0:
         return False
     text = getattr(paragraph, "unicode", "") or ""
+    if _numbered_contributors(text):
+        return True
+    if (re.match(r"^\s*Authors?[’']\s+addresses?:", text, re.I)
+            and len(_EMAIL_EVIDENCE_RE.findall(text)) >= 2
+            and len(_AFFILIATION_RE.findall(text)) >= 2):
+        return True
+    # Numbered author lines are often followed by a separate institution
+    # list. Preserve their spelling and affiliation links as a single unit.
+    if len(text) < 650 and re.search(r"[∗†‡]\s*,", text):
+        parts = re.split(r"\s*,\s*(?:and\s+)?", text.strip().rstrip(","))
+        if (len(parts) >= 2 and all(re.fullmatch(
+                r"(?:[A-ZÀ-Þ][^\W\d_]*(?:-[A-ZÀ-Þ][^\W\d_]*)?[.’']?\s+){1,4}[A-ZÀ-Þ][^\W\d_]+\s*[∗†‡¶]+", name)
+                for name in parts)
+                and not any(w.casefold() in _TRANSLATABLE_TITLE_WORDS for w in re.findall(r"[A-Za-z]+", text))):
+            return True
+    if len(text) < 650 and re.search(r"[^\W\d_]\d{1,2}\s*,", text):
+        names = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b|&)\s*", text)
+        if len(names) >= 2 and all(re.fullmatch(
+                r"(?:[A-ZÀ-Þ][^\W\d_’']*[.’'-]?\s+){1,4}[A-ZÀ-Þ][^\W\d_]+[∗†‡]?\d{1,2}", name)
+                for name in names):
+            return True
+    if (getattr(paragraph,"layout_label","") == "title"
+            and re.fullmatch(r"\s*[A-ZÀ-Þ][^\W\d_]+(?:\s+[A-ZÀ-Þ][^\W\d_]+){1,3}\s*[∗†‡]\s*", text)
+            and not any(w.casefold() in _TRANSLATABLE_TITLE_WORDS for w in text.split())):
+        return True
+    if len(text) < 760 and re.match(r"^[A-ZÀ-Þ][^\W\d_]+(?:[ ’'-][^\W\d_]+)+", text):
+        # Bylines with society membership grades and repository cover sheets
+        # often contain no address and must keep their citable spelling.
+        if (re.search(r"(?:Member|Fellow)\s*,\s*IEEE\b", text)
+                and text.count(",") >= 2 and not re.search(r"[!?;:]|[a-z]\.\s", text)
+                and all(w in _BYLINE_JOINERS for w in _ordinary_english_words(text))):
+            return True
+        if (re.match(r"^[A-ZÀ-Þ][\w'’-]+(?: [A-ZÀ-Þ][\w'’-]+){1,3},\s*[A-ZÀ-Þ]", text)
+                and re.search(r"\b(?:19|20)\d{2}\b", text)
+                and re.search(r"\bpp\.\s*\d+\s*[-–]\s*\d+", text)
+                and re.search(r"\b10\.\d{4,9}/\S+", text)):
+            return True
     if _EMAIL_EVIDENCE_RE.search(text):
+        # Numbered institutions and a common list of mailboxes often form
+        # one spanning block. Names before the @ are not English prose.
+        group = re.search(r"\{[\w.,\s+-]{3,300}\}\s*@[\w.-]+\s*$", text)
+        if group and len(text) <= 800:
+            head = re.sub(r"(?<=\d)(?=[A-Z])", " ", text[:group.start()]).strip()
+            if (re.match(r"\d{1,2}\s+[A-Z]", head) and len(_AFFILIATION_RE.findall(head)) >= 2
+                    and not re.search(r"[!?;:]|[a-z]\.(?:\s|$)", head)
+                    and all(word in _BYLINE_JOINERS for word in _ordinary_english_words(head))):
+                return True
         if re.match(r"^[\s*∗†‡]*corresponding authors?\.\s+e-?mail addresses?:", text, re.I):
             tail = _URL_EMAIL_DOMAIN_RE.sub(" ", text.split(":", 1)[-1])
             if not re.search(r"\b[a-z]{3,}\b", tail):
@@ -2079,6 +2265,12 @@ def _is_first_page_author_block(paragraph: Any, page_index: int) -> bool:
     affiliation = _AFFILIATION_RE.search(plain)
     if not affiliation or len(plain) > 720 or re.search(r"[!?;:]|[a-z]\.(?:\s|$)", plain):
         return False
+    # ACM bylines may contain one uppercase name per institution and a
+    # hyphenated proper name. Only ignore lower-case syllables in that name.
+    if re.match(r"^(?:[A-ZÀ-Þ](?:\.|[A-ZÀ-Þ'’-]+)\s+){1,5}[A-ZÀ-Þ][A-ZÀ-Þ'’-]+,\s*[A-ZÀ-Þ]", plain):
+        names_only = re.sub(r"\b[A-ZÀ-Þ][^\W\d_]+-[a-z]+\b", " ", plain)
+        if all(word in _BYLINE_JOINERS for word in _ordinary_english_words(names_only)):
+            return True
     if any(word not in _BYLINE_JOINERS for word in _ordinary_english_words(plain)):
         return False
     # Some journals separate the name line from a list of keyed affiliations.
@@ -2157,6 +2349,63 @@ def _formula_placeholder_nesting(text: str) -> Counter[tuple[str, tuple[str, ...
     return nesting
 
 
+_PERCENT_VALUE = re.compile(
+    r"(?<![\d.])(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:\\?%|percent\b|个?百分点)", re.I
+)
+
+
+def _percentages(text: str) -> Counter:
+    normalized = unicodedata.normalize("NFKC", text).replace("−", "-")
+    normalized = _ANY_STYLE_TAG_RE.sub("", normalized)
+    # A dash between complete percentages denotes a range. Preserve a
+    # leading minus on individual numbers and explicitly negative endpoints.
+    normalized = re.sub(r"(?<=%)\s*[-–—]\s*(?=\d+(?:\.\d+)?\s*\\?%)", " ", normalized)
+    return Counter(Decimal(x.replace(",", "")) for x in _PERCENT_VALUE.findall(normalized))
+
+
+_FRACTIONAL_SCORE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(-?0\.\d{2,})(?![\dA-Za-z_]|\.\d)"
+    r"(?!\s*(?:%|percent\b|million\b|billion\b|thousand\b|[万亿]|个?百分点))", re.I
+)
+_METRIC_MISMATCH = re.compile(
+    r"(?:F[- ]?1\s*(?:得分|分数|值)?|准确率|召回率|精确率)\s*(?:为|达到|是)\s*"
+    r"[A-Z][A-Za-z_-]{1,24}(?:19|20)\d{2}(?![A-Za-z0-9_])"
+)
+
+
+def _decimal_scores(text: str) -> Counter:
+    """Check fractional values and their multiplicity, excluding version strings and scaled units."""
+    plain = unicodedata.normalize("NFKC", _ANY_STYLE_TAG_RE.sub("", text)).replace("−", "-")
+    return Counter(map(Decimal, _FRACTIONAL_SCORE.findall(plain)))
+
+
+def _reference_years(text: str) -> Counter:
+    """Print years in parenthesized author references, even before display math."""
+    plain = _ANY_STYLE_TAG_RE.sub("", text)
+    return Counter(year for group in re.findall(r"\(([^()]{3,700})\)", plain)
+                   for year in re.findall(
+                       r"[A-ZÀ-Þ][\w'’.-]+(?: et al\.?)?[,]?\s+((?:19|20)\d\d)(?!\d)", group))
+
+
+_MARKED_UNIT = re.compile(r"(\{v\d+\})\s*(%|[MkB]|ms|毫秒)(?![A-Za-z0-9_])")
+_MEASURED_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_MILLISECONDS = re.compile(
+    rf"(?<![A-Za-z0-9.])({_MEASURED_NUMBER}(?:\s*(?:[,、]|和|与|及|and|vs\.?)\s*"
+    rf"{_MEASURED_NUMBER}){{0,5}})\s*(?:ms(?![A-Za-z])|毫秒)"
+)
+
+
+def _quantity_anchors(text: str) -> Counter:
+    """Count a measured delay, or an inline formula and its own magnitude suffix."""
+    plain = unicodedata.normalize("NFKC", _ANY_STYLE_TAG_RE.sub("", text))
+    anchors = Counter((marker, "ms" if unit == "毫秒" else unit)
+                      for marker, unit in _MARKED_UNIT.findall(plain))
+    for series in _MILLISECONDS.findall(plain):
+        for number in re.findall(_MEASURED_NUMBER, series):
+            anchors[(Decimal(number.replace(",", "")), "ms")] += 1
+    return anchors
+
+
 def validate_translation_output(
     source: str,
     translated: Any,
@@ -2194,6 +2443,14 @@ def validate_translation_output(
             checks["missing_continuation_identifier"] = True
             return {"usable": False, "reason": "跨页续句遗漏技术名称，已进入合并补译。", "checks": checks}
     identical = " ".join(output.split()) == " ".join(source.split())
+    # A technical name can occupy the final line of a sentence on its own.
+    # Only accept the exact same spelling and a terminal punctuation change.
+    if (_is_fragment_item(item) and item.get("fragment_part")=="second"
+            and re.fullmatch(r"[A-Z][A-Za-z0-9+_-]{2,24}\.",source.strip())
+            and source.strip()[:-1].lower() not in _TRANSLATABLE_TITLE_WORDS
+            and output.strip() in (source.strip(),source.strip()[:-1]+"。")):
+        checks["kept_verbatim"] = True
+        return {"usable":True,"reason":"保留末行独立专名。","checks":checks}
     # A term, abbreviation or identifier may legitimately come back unchanged
     # even from a must-translate label ("Adaboost", "F1", "http"); it keeps the
     # original glyphs and is not a failed translation.
@@ -2220,6 +2477,10 @@ def validate_translation_output(
     residue_ratio = _source_english_residue_ratio(source, output)
     checks["source_english_residue_ratio"] = round(residue_ratio, 4)
     plain_output = _PLACEHOLDER_TOKEN_RE.sub(" ", output)
+    if ((has_ordinary_words or any(len(word)>=4 for word in source_words))
+            and not any(c.isalnum() for c in plain_output)):
+        checks["empty_continuation"] = True
+        return {"usable":False, "reason":"应译文字只返回了标点，已进入合并补译。","checks":checks}
     output_words = set(_ordinary_english_words(output))
     # No Chinese at all and every ordinary source word still there: an English
     # echo, even if only punctuation or spacing was changed.
@@ -2347,6 +2608,36 @@ def validate_translation_output(
             ),
             "checks": checks,
         }
+
+    if "%" in source or "％" in source or re.search(r"\d\s*percent\b", source, re.I):
+        missing = _percentages(source) - _percentages(output)
+        if missing:
+            checks["missing_percentages"] = sum(missing.values())
+            return {"usable": False, "reason": "译文遗漏或改写了百分比，已进入合并补译。", "checks": checks}
+
+    if "{v" in source or "ms" in source:
+        lost = _quantity_anchors(source) - _quantity_anchors(output)
+        if lost:
+            checks["missing_units"] = sum(lost.values())
+            return {"usable": False, "reason": "数值与原有单位不匹配，已进入合并补译。", "checks": checks}
+
+    if "(" in source:
+        lost = _reference_years(source) - Counter(re.findall(
+            r"(?<!\d)(?:19|20)\d\d(?!\d)", _ANY_STYLE_TAG_RE.sub("",output)))
+        if lost:
+            checks["missing_reference_years"] = sum(lost.values())
+            return {"usable": False, "reason": "译文遗漏或改写了引文年份，已进入合并补译。", "checks": checks}
+
+    if ("数据集" in output or "F1" in output) and _METRIC_MISMATCH.search(
+            unicodedata.normalize("NFKC", _ANY_STYLE_TAG_RE.sub("",output))):
+        checks["metric_mismatch"] = True
+        return {"usable": False, "reason": "指标值与数据集名称错位，已进入合并补译。", "checks": checks}
+
+    if "0." in source:
+        missing = _decimal_scores(source) - _decimal_scores(output)
+        if missing:
+            checks["missing_decimals"] = sum(missing.values())
+            return {"usable": False, "reason": "译文遗漏或改写了小数值，已进入合并补译。", "checks": checks}
 
     # Confirmed verbatim content (links, short identifiers, evidenced bylines)
     # is identical by design; the length/edit-distance heuristics do not apply.
@@ -2919,23 +3210,55 @@ def _paragraph_is_reference_heading(paragraph: Any) -> bool:
     return bool(_REFERENCE_HEADING_RE.match(str(getattr(paragraph, "unicode", "") or "")))
 
 
+def _numbered_bibliography(paragraphs, index):
+    """Require a sequence of numbered publications, not bracketed body citations."""
+    head = getattr(paragraphs[index], "unicode", "") or ""
+    if not re.match(r"^\s*\[\s*1\s*\]", head):
+        return False
+    sample = " ".join((getattr(p, "unicode", "") or "")[:2400]
+                      for p in paragraphs[index:index+6])[:2400]
+    labels = list(re.finditer(r"\[\s*(\d{1,3})\s*\]", sample))
+    if [q[1] for q in labels[:4]] != ["1","2","3","4"]:
+        return False
+    evidence = 0
+    for i, marker in enumerate(labels[:4]):
+        end = labels[i+1].start() if i+1<len(labels) else marker.end()+450
+        entry = sample[marker.end():end]
+        if (re.search(r"\b(?:18|19|20)\d{2}\b", entry)
+                and re.search(r"(?:\b[A-Z]\.\s*[A-ZÀ-Þ]|\bet\s+al\.|https?://|10\.\d{4,9}/)",entry)):
+            evidence += 1
+    return evidence >= 3
+
+
 def collect_reference_paragraph_ids(document: Any, translate_references: bool) -> set[int]:
     """Keep a detected bibliography region out of translation unless opted in."""
     if translate_references:
         return set()
     references_started = False
     reference_ids: set[int] = set()
-    for page in getattr(document, "page", ()) or ():
-        for paragraph in getattr(page, "pdf_paragraph", ()) or ():
+    pages = getattr(document, "page", ()) or ()
+    for number, page in enumerate(pages):
+        paragraphs = getattr(page, "pdf_paragraph", ()) or ()
+        for index, paragraph in enumerate(paragraphs):
             label = _paragraph_layout_label(paragraph)
             heading = str(getattr(paragraph, "unicode", "") or "")
             if references_started and (
                 _REFERENCE_END_LAYOUT_RE.search(label)
                 or _REFERENCE_END_HEADING_RE.match(heading)
                 or _REFERENCE_END_HEADING_DETAIL_RE.match(heading)
+                or (label in {"title","section_title","heading"} and
+                    _POST_REFERENCE_SECTION.fullmatch(" ".join(heading.split())))
+                or (label in {"title","section_title","heading"} and
+                    re.fullmatch(r"\s*[A-Z](?:\.\d+)*\.?\s+[A-Z][^.;\n]{2,108}\s*", heading))
+                or re.match(r"^[A-ZÀ-Þ][^,;()]{3,70}\((?:\w+\s*){1,3},\s*IEEE\)\s*received\b",
+                            heading)
+                or (label in {"figure_caption", "table_caption"} and
+                    re.match(r"^\s*(?:Fig(?:ure)?\.?|Table)\s*\d+\s*[:.]", heading, re.I))
             ):
                 references_started = False
-            if _REFERENCE_LAYOUT_RE.search(label) or _paragraph_is_reference_heading(paragraph):
+            if (_REFERENCE_LAYOUT_RE.search(label) or _paragraph_is_reference_heading(paragraph)
+                    or (not references_started and number >= len(pages)//3
+                        and _numbered_bibliography(paragraphs, index))):
                 references_started = True
             if references_started:
                 reference_ids.add(id(paragraph))
@@ -3013,12 +3336,29 @@ def _paragraph_is_marginal_or_stamp(paragraph: Any, page: Any) -> bool:
     label = _paragraph_layout_label(paragraph)
     if _PRESERVED_LAYOUT_RE.search(label):
         return True
+    if label in {"abandon","footnote","note"} and re.fullmatch(
+            r"[A-ZÀ-Þ][A-Za-zÀ-ž'’-]+,?\s+(?:19|20)\d{2}[a-z]?\)\.?",text):
+        return True
     if not text:
         return False
     if _LICENSE_STAMP_RE.search(text):
         return True
 
     edge_text = _is_in_page_edge_band(paragraph, page)
+    # A citation footer can be broken into different pieces on the first
+    # and subsequent pages. Preserve it before a folio can enter the DOI.
+    if (edge_text and len(text) < 420 and re.search(r"\(\s*(?:19|20)\d{2}\s*\)", text)
+            and re.search(r"(?:doi\.org/|doi:\s*)10\.\d{4,9}/", text, re.I)):
+        return True
+    if edge_text and re.fullmatch(r"Published by (?:the )?[A-Z][A-Za-z &.'-]{2,82}", text):
+        return True
+    # The folio and venue are sometimes one paragraph. Reflowing that block
+    # collides with the original folio repeated by the bilingual margin layer.
+    if (edge_text and len(text) <= 480
+            and re.match(r"^(?:\d{1,5}\s*)?(?:proceedings of|workshop on|conference on)\b", text, re.I)
+            and re.search(r"(?:19|20)\d{2}", text)
+            and re.search(r"\b(?:pages|pp\.?)\s*\d+\s*[-–—]\s*\d+|\bcopyright\b|©", text, re.I)):
+        return True
 
     if re.fullmatch(r"(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?", text, re.I):
         return True
@@ -3554,10 +3894,12 @@ def translate_json_items_with_splitting(
 
         parsed, complete_array, cutoff_error = _parse_json_array_prefix(cleaned)
         is_truncated = finish_reason == "length" or cutoff_error
+        if not is_truncated and not complete_array:
+            parsed = _recover_json_rows(cleaned, batch)
+            complete_array = bool(parsed)
+        if len(response) > 3 and callable(response[3]):
+            parsed = response[3](parsed)
         if not is_truncated:
-            if not complete_array:
-                parsed = _recover_json_rows(cleaned, batch)
-                complete_array = bool(parsed)
             if not complete_array:
                 aligned = _failed_json_items(
                     batch, "模型返回了无效的 JSON，已保留原文。"
@@ -4064,7 +4406,6 @@ class TranslationPolicy(logging.Handler):
 
     def decision(self) -> dict[str, Any] | None:
         with self._lock:
-            attempts = self.paragraph_attempts
             failures = self.failed_paragraphs
             first_error = self.first_error
             details = []
@@ -4199,141 +4540,98 @@ def _extract_json_array_prompt(text: str) -> tuple[str, list[dict[str, Any]]] | 
     return text[:start], items
 
 
-def _normalize_cjk_tounicode(data: bytes) -> bytes:
-    """Patch single-character destinations in the backend's CMap records.
+def _parallel_subscription(groups, translator, state, api_key):
+    """Send a long Codex main batch once in parallel, then validate by original ID."""
+    budget = state["request_budget"]
+    first = budget.requests  # request_once already reserved the first part.
+    size = len(groups)
+    if not 2 <= size <= _load_helper("ztf_codex_subscription").MAX_WORKERS or first + size - 1 > budget.max_requests:
+        raise RequestCapExceeded("并行分段会超出请求上限。")
+    client = state["subscription"]
+    started = time.perf_counter()
+    finished = 0
+    notify = state.get("notify_progress")
 
-    Keep unrelated entries (including multi-character destinations) verbatim.
-    This deliberately handles bfchar, scalar ranges and array ranges,
-    rather than parsing arbitrary source-PDF CMaps.
-    """
-    def destination(value: bytes) -> bytes:
-        # MuPDF also emits five-digit scalar values for supplementary glyphs.
-        if len(value) == 5:
-            code = int(value, 16)
-            if 0x2F800 <= code <= 0x2FA1F:
-                return unicodedata.normalize("NFD", chr(code)).encode("utf-16-be").hex().encode()
-            return value
-        if len(value) % 4:
-            return value
-        raw = bytes.fromhex(value.decode("ascii"))
-        try:
-            char = raw.decode("utf-16-be")
-        except UnicodeDecodeError:
-            return value
-        if len(char) == 1 and (
-            0xF900 <= ord(char) <= 0xFAFF or 0x2F800 <= ord(char) <= 0x2FA1F
-        ):
-            return unicodedata.normalize("NFD", char).encode("utf-16-be").hex().encode()
-        return value
+    def progress():
+        if notify:
+            notify(f"Codex 并行翻译 · 已返回 {finished}/{size} 批", 25, finished, size)
 
-    def block(match: re.Match[bytes]) -> bytes:
-        kind, body = match.group("kind", "body")
-        if kind == b"bfchar":
-            changed = re.sub(
-                rb"(?m)^(\s*<[0-9a-fA-F]+>\s*)<([0-9a-fA-F]+)>([ \t]*\r?$)",
-                lambda entry: entry[1] + b"<" + destination(entry[2]) + b">" + entry[3],
-                body,
-            )
-            return match[0].replace(body, changed, 1)
+    def record(index, response, elapsed, error):
+        nonlocal finished
+        usage = getattr(response, "usage", None)
+        row = {
+            "event": "request", "phase": "main", "engine": "codex",
+            "request_index": first+index, "parallel_group": first, "parallel_size": size,
+            "item_count": len(groups[index]), "duration_ms": elapsed,
+            "wire_rows": getattr(response, "wire_rows", None),
+            "bound_rows": getattr(response, "bound_rows", None),
+            "requested_model": state["subscription_model"], "response_model": None,
+            "token_param": None, "max_output_tokens": None,
+            "actual_input_tokens": getattr(usage, "prompt_tokens", None),
+            "actual_output_tokens": getattr(usage, "completion_tokens", None),
+            "cached_input_tokens": getattr(usage, "prompt_cache_hit_tokens", None),
+            "finish_reason": "stop" if response is not None else None,
+        }
+        if error is not None:
+            row["error"] = log_safe_error(error, api_key)
+        _write_job_log(state, row, api_key)
+        finished += 1
+        progress()
 
-        def ranges(entry: re.Match[bytes]) -> list[bytes]:
-            first, last, value, array = entry.group(1, 2, 3, 4)
-            if array is not None:
-                changed = re.sub(
-                    rb"<([0-9a-fA-F]+)>",
-                    lambda item: b"<" + destination(item[1]) + b">", array,
-                )
-                return [entry[0].replace(array, changed, 1)]
-            start, stop = int(first, 16), int(last, 16)
-            # Generated Identity-H fonts use two-byte CIDs. Leave other forms alone.
-            if len(first) != 4 or len(last) != 4 or (len(value) != 5 and len(value) % 4):
-                return [entry[0]]
-            base = int(value, 16)
-            lines = []
-            run = start
-            for cid in range(start, stop + 1):
-                original = f"{base + cid - start:0{len(value)}x}".encode()
-                normalized = destination(original)
-                if normalized.lower() == original.lower():
-                    continue
-                if run < cid:
-                    lines.append(f"<{run:04x}><{cid - 1:04x}><{base + run - start:0{len(value)}x}>")
-                lines.append(f"<{cid:04x}><{cid:04x}><{normalized.decode('ascii')}>")
-                run = cid + 1
-            if not lines:
-                return [entry[0]]
-            if run <= stop:
-                lines.append(f"<{run:04x}><{stop:04x}><{base + run - start:0{len(value)}x}>")
-            return [line.encode() for line in lines]
+    budget.add_additional_requests(size-1)
+    for _ in groups[1:]:
+        budget.reserve_request()
+    progress()
+    try:
+        answers = client.complete(groups, record)
+    finally:
+        _write_job_log(state, {
+            "event":"codex_parallel", "request_index":first, "count":size,
+            "duration_ms":round((time.perf_counter()-started)*1000, 3),
+        }, api_key)
+    if notify:
+        notify("正在校验订阅译文", 30)
+    combined = []
+    for index, (items, answer) in enumerate(zip(groups, answers, strict=True)):
+        translator.update_token_count(answer)
+        text = answer.choices[0].message.content.strip()
+        text = re.sub(r"^(\x60\x60\x60(?:json)?|<json>)\s*|\s*(\x60\x60\x60|</json>)$", "", text)
+        rows, complete, cut = _parse_json_array_prefix(text)
+        if cut:
+            rows = rows[:-1]
+        elif not complete:
+            rows = _recover_json_rows(text, items)
+        # Do not let a duplicate ID in a different turn replace valid text.
+        # Unconfirmed rows stay absent and enter the existing repair pass.
+        confirmed = [r for r in _align_json_items(items, rows) if not r.get("_ztf_failed")]
+        if len(confirmed) != len(items):
+            _write_job_log(state, {
+                "event": "subscription_batch_gap", "request_index": first+index,
+                "expected": len(items), "confirmed": len(confirmed), "parsed": len(rows),
+                "complete": complete, "truncated": cut,
+            }, api_key)
+        combined.extend(confirmed)
+    return json.dumps(combined, ensure_ascii=False, separators=(",", ":")), "stop", None
 
-        records = []
-        changed = False
-        cursor = 0
-        for entry in re.finditer(
-            rb"<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*"
-            rb"(?:<([0-9a-fA-F]+)>|(\[(?:\s*<[0-9a-fA-F]+>)*\s*\]))",
-            body,
-        ):
-            # Keep an unsupported block intact instead of dropping its contents.
-            if body[cursor:entry.start()].strip():
-                return match[0]
-            rewritten = ranges(entry)
-            records.extend(rewritten)
-            changed |= rewritten != [entry[0]]
-            cursor = entry.end()
-        if not changed or body[cursor:].strip():
-            return match[0]
-        return b"\n".join(
-            str(len(records[offset:offset + 100])).encode() + b" beginbfrange\n"
-            + b"\n".join(records[offset:offset + 100]) + b"\nendbfrange"
-            for offset in range(0, len(records), 100)
-        )
 
-    return re.sub(
-        rb"\d+ begin(?P<kind>bfchar|bfrange)\s*\n(?P<body>.*?)end(?P=kind)",
-        block, data, flags=re.S,
+def _layout_runtime(module, logical_cpus, *, directml=False):
+    return _load_helper("ztf_layout_runtime").detector_runtime(
+        module, logical_cpus, directml=directml
     )
-
-
-def _reproduce_generated_cmaps(doc: Any, resources: Any = None) -> Any:
-    """Repair copy/search text for the generated fonts in mono and split PDFs."""
-    from babeldoc.assets.embedding_assets_metadata import FONT_NAMES
-
-    seen = set()
-    replacements = {}
-    for page in doc:
-        for font in page.get_fonts():
-            if font[0] in seen or (resources is not None and font[4] not in resources):
-                continue
-            name = re.sub(r"^[A-Z]{6}\+", "", font[3])
-            if font[1] != "ttf" or name not in FONT_NAMES or ".ttf" not in font[4]:
-                continue
-            seen.add(font[0])
-            kind, value = doc.xref_get_key(font[0], "ToUnicode")
-            if kind != "xref":
-                continue
-            xref = int(value.split()[0])
-            if xref not in replacements:
-                original = doc.xref_stream(xref)
-                normalized = _normalize_cjk_tounicode(original)
-                target = xref
-                if normalized != original:
-                    if resources is not None:
-                        # A split document may share this map with the source side.
-                        target = doc.get_new_xref()
-                        doc.update_object(target, "<<>>")
-                    doc.update_stream(target, normalized)
-                replacements[xref] = target
-            if replacements[xref] != xref:
-                doc.xref_set_key(font[0], "ToUnicode", f"{replacements[xref]} 0 R")
-    return doc
 
 
 def _install_pdf_unicode_patch() -> None:
     from babeldoc.format.pdf import high_level
+    from babeldoc.format.pdf.document_il.backend import pdf_creater
 
     # fix_cmap already saves to a working file before replacing each output PDF.
-    high_level.reproduce_cmap = _reproduce_generated_cmaps
+    helper = _load_helper("ztf_pdf_text")
+    high_level.reproduce_cmap = helper.reproduce_generated_cmaps
+    helper.install_text_compaction(pdf_creater.PDFCreater)
+    # The runner pins BabelDOC 0.6.4 and uses spawn. Keep its own timeout,
+    # cancellation and fallback logic, changing only the child import path.
+    pdf_creater._subset_fonts_process = helper.subset_pdf_worker
+    pdf_creater._save_pdf_clean_process = helper.save_pdf_worker
 
 
 def _install_min_request_patches(
@@ -4357,12 +4655,7 @@ def _install_min_request_patches(
 
     _install_pdf_unicode_patch()
     _install_figure_background_hook(StylesAndFormulas, request_state, api_key)
-    formula_spec = importlib.util.spec_from_file_location(
-        "ztf_inline_formulas", os.path.join(os.path.dirname(__file__), "ztf_inline_formulas.py")
-    )
-    formula_module = importlib.util.module_from_spec(formula_spec)
-    formula_spec.loader.exec_module(formula_module)
-    formula_module.install_inline_formula_patch()
+    _load_helper("ztf_inline_formulas").install_inline_formula_patch()
     original_openai = openai.OpenAI
 
     original_post_translate_paragraph = ILTranslator.post_translate_paragraph
@@ -4398,7 +4691,7 @@ def _install_min_request_patches(
     def post_translate_paragraph_with_log(instance: Any, paragraph: Any, *args: Any, **kwargs: Any) -> Any:
         translate_input = args[1] if len(args) > 1 else kwargs.get("translate_input")
         translated_text = args[2] if len(args) > 2 else kwargs.get("translated_text")
-        normalized_text = _normalize_translated_punctuation(translated_text, paragraph)
+        normalized_text = _normalize_translated_punctuation(translated_text, paragraph, translate_input)
         if normalized_text != translated_text:
             args = list(args)
             if len(args) > 2:
@@ -4418,6 +4711,7 @@ def _install_min_request_patches(
             translated_text,
             lambda: original_post_translate_paragraph(instance, paragraph, *args, **kwargs),
             model_output=accepted.get("text"),
+            kept_verbatim=accepted.get("kept_verbatim",False),
         )
         if outcome == "kept_verbatim":
             _mark_paragraph_kept_verbatim(request_state, policy, paragraph)
@@ -4469,15 +4763,25 @@ def _install_min_request_patches(
     original_generate_fallback_line_layouts = (
         LayoutParser.generate_fallback_line_layout_for_page
     )
+    # BabelDOC submits all pages to a thread pool. Resolve the helper once,
+    # before a worker can observe a partially initialized sibling module.
+    clip_paint = _figure_background_helper().discard_clipped_paint
 
     @functools.wraps(original_generate_fallback_line_layouts)
     def generate_fallback_line_layouts_with_caption_merge(
         instance: Any, page: Any, progress: Any
     ) -> Any:
+        # Hidden text outside the imported graphic would otherwise be treated
+        # as uncovered prose and eventually compete for the visible columns.
+        clipped, graphics = clip_paint(page)
+        if clipped or graphics:
+            _write_job_log(request_state, {"event": "clipped_form_glyphs",
+                           "page": page.page_number+1, "count": clipped, "graphics": graphics}, api_key)
         # 必须在 pdf_paragraph 生成和表格内容判定之前把题注碎片并回 caption 框，
         # 否则题注会被拆成多个段落，部分碎片被保留、部分被送译（中英混杂）。
         result = original_generate_fallback_line_layouts(instance, page, progress)
         _merge_caption_fragment_layouts(page)
+        body_layout.extend_prose_edges(page)
         return result
 
     LayoutParser.generate_fallback_line_layout_for_page = (
@@ -4497,13 +4801,14 @@ def _install_min_request_patches(
         pbar = args[2] if len(args) > 2 else None
         try:
             translate_input = accepted["translate_input"]
-            accepted_text = _normalize_translated_punctuation(accepted["text"], paragraph)
+            accepted_text = _normalize_translated_punctuation(accepted["text"], paragraph, translate_input)
             outcome, _ = _apply_translation_output(
                 getattr(translate_input, "unicode", None),
                 accepted_text,
                 lambda: original_post_translate_paragraph(
                     owner, paragraph, tracker, translate_input, accepted_text
                 ),
+                kept_verbatim=accepted.get("kept_verbatim",False),
             )
             if outcome == "kept_verbatim":
                 _mark_paragraph_kept_verbatim(request_state, policy, paragraph)
@@ -4605,7 +4910,7 @@ def _install_min_request_patches(
         use_english_line_break: bool = True,
     ) -> Any:
         if not _font_policy_body(paragraph):
-            return original_layout_typesetting_units(
+            result = original_layout_typesetting_units(
                 instance,
                 typesetting_units,
                 box,
@@ -4614,6 +4919,20 @@ def _install_min_request_patches(
                 paragraph,
                 use_english_line_break,
             )
+            # Small translated examples and captions are hard to read after
+            # the default 1.5-em leading forces another size reduction. Keep
+            # the native box, line breaker and all glyph fit checks in place.
+            if (not result[1] and .94 <= scale <= 1 and line_skip > 1.3
+                    and id(paragraph) in request_state.get("translated_paragraph_ids", ())
+                    and 0 < (getattr(getattr(paragraph, "pdf_style", None), "font_size", None) or 0) <= 8
+                    and len(typesetting_units) >= 40 and not _is_independent_formula_paragraph(paragraph)
+                    and "table" not in _paragraph_layout_label(paragraph).lower()):
+                for leading in (1.3, 1.2):
+                    fitted = original_layout_typesetting_units(
+                        instance, typesetting_units, box, scale, leading, paragraph, use_english_line_break)
+                    if fitted[1]:
+                        return fitted
+            return result
         spacing = request_state.get("body_line_spacing", {}).get(id(paragraph), 1.5)
         return body_layout.layout_body(typesetting_units, box, paragraph, spacing)
 
@@ -4716,6 +5035,7 @@ def _install_min_request_patches(
                 for paragraph in owner.pdf_paragraph:
                     if id(paragraph) in translated_ids:
                         body_layout.clean_citation_boundaries(paragraph)
+                        body_layout.fit_small_caption(paragraph)
             instance.preprocess_document(document, pbar)
             deferred_by_page: list[list[tuple[Any, Any, Any]]] = []
             source_boxes = {id(p): copy.deepcopy(p.box) for page in document.page
@@ -4744,7 +5064,9 @@ def _install_min_request_patches(
                     breaks = body_layout.detached_breaks(page, source_text_by_id, translated)
                     marks = body_layout.vector_separators(
                         page, request_state.get("document_paragraph_snapshots", {}),
-                        [p for p, _, _ in page_entries if _font_policy_body(p)],
+                        [p for p, _, _ in page_entries if _font_policy_body(p) or (
+                            id(p) in translated and _paragraph_layout_label(p) in
+                            {"figure_caption", "table_caption", "table_title"})],
                     )
                     request_state.update(detached_breaks=breaks, vector_separators=marks)
                     body_layout.prelayout_body_columns(
@@ -4769,6 +5091,8 @@ def _install_min_request_patches(
                     if marks:
                         page.pdf_curve[:] = [curve for curve in page.pdf_curve
                                               if marks.get(id(curve)) not in translated]
+                        page.pdf_form[:] = [form for form in page.pdf_form
+                                            if marks.get(id(form)) not in translated]
                 if pbar is not None:
                     pbar.advance()
 
@@ -4979,8 +5303,14 @@ def _install_min_request_patches(
 
     def commit_body(instance: Any, paragraph: Any, page: Any, prepared: tuple) -> None:
         compositions, curves, forms = prepared
+        if getattr(paragraph, "render_order", None) is not None:
+            moved = _load_helper("ztf_pdf_text").order_separators(compositions)
+            if moved:
+                _write_job_log(request_state, {"event": "number_separators_ordered",
+                    "page": page.page_number + 1, "count": moved}, api_key)
         paragraph.pdf_paragraph_composition = compositions
-        paragraph.scale = paragraph.optimal_scale = 1.0
+        paragraph.scale = paragraph.optimal_scale = request_state.get("body_fitted_scale", {}).get(
+            id(paragraph), 1.0)
         page.pdf_curve.extend(curves)
         page.pdf_form.extend(forms)
         instance._update_paragraph_render_order(paragraph)
@@ -5013,6 +5343,14 @@ def _install_min_request_patches(
                 request_state.get("blank_style_pairs_removed", 0)
                 + len(raw.placeholders) - len(clean.placeholders)
             )
+        if request_state.get("subscription"):
+            minimal = _style_guards().prune_default_styles(clean)
+            if minimal is not clean:
+                request_state["plain_style_pairs_removed"] = (
+                    request_state.get("plain_style_pairs_removed", 0)
+                    + len(clean.placeholders) - len(minimal.placeholders)
+                )
+                clean = minimal
         return clean
 
     ILTranslator.get_translate_input = prepare_translation_input
@@ -5101,7 +5439,7 @@ def _install_min_request_patches(
             *,
             prefix_override: str | None = None,
             phase: str = "main",
-        ) -> tuple[str, str | None, Any]:
+        ) -> tuple:
             nonlocal request_index
             wait_for_split_request(request_index)
             request_index += 1
@@ -5133,23 +5471,45 @@ def _install_min_request_patches(
                 if prefix_override is not None
                 else parsed_prompt[0] if parsed_prompt else ""
             )
-            prompt_text = (
-                prompt_prefix + json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
-                if parsed_prompt
-                else text
-            )
             active_translator = request_state.get("active_llm_translator")
             token_counter = getattr(active_translator, "calc_token_count", None)
-            estimated_output_tokens = (
-                sum(
-                    estimate_output_tokens(
-                        int(token_counter(str(item.get("input", ""))))
-                    )
-                    for item in batch
-                )
-                if callable(token_counter)
-                else None
-            )
+            restore_literals = restore_slots = None
+            original_count = len(batch)
+            call_options = options
+            if request_state.get("subscription") and parsed_prompt:
+                text_client = _load_helper("ztf_codex_subscription")
+                repairing = phase in {"repair","fragment_group_split_retry"}
+                batch, restore_literals = text_client.compact_rows(batch,repair=repairing)
+                if repairing:
+                    batch, restore_slots = text_client.repair_text_slots(batch)
+                call_options = dict(options, translation_rows=batch)
+
+            def restore(answers):
+                if restore_slots:
+                    answers = restore_slots(answers)
+                return restore_literals(answers) if restore_literals else answers
+
+            def result(answer):
+                return (*answer, restore) if restore_literals or restore_slots else answer
+
+            estimates = ([int(token_counter(str(item.get("input", "")))) for item in batch]
+                         if callable(token_counter) else None)
+            workers = request_state.get("subscription_workers", 1)
+            if (request_state.get("subscription") and parsed_prompt and phase == "main"
+                    and estimates and workers > 1):
+                available = request_budget.max_requests - request_budget.requests + 1
+                parts = _load_helper("ztf_codex_subscription").partition(
+                    batch, estimates, min(workers, available))
+                if len(parts) > 1:
+                    return result(_parallel_subscription(
+                        parts, instance, request_state, api_key))
+            if request_state.get("subscription") and parsed_prompt:
+                prompt_text = ""
+            else:
+                prompt_text = (prompt_prefix + json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
+                               if parsed_prompt else text)
+            estimated_output_tokens = (sum(map(estimate_output_tokens, estimates))
+                                       if estimates is not None else None)
             request_items_log = [
                 {
                     "id": item.get("id"),
@@ -5166,12 +5526,12 @@ def _install_min_request_patches(
                 instance.client,
                 request_state,
                 max_output_tokens,
-                request_metadata={"phase": phase, "item_count": len(batch),
+                request_metadata={"phase": phase, "item_count": original_count,
                                   "estimated_output_tokens": estimated_output_tokens,
                                   "items": [] if phase == "fragment_group_split_retry" else request_items_log},
                 api_key=api_key,
                 model=instance.model,
-                **options,
+                **call_options,
                 messages=[{"role": "user", "content": prompt_text}],
                 extra_headers=extra_headers,
                 extra_body=instance.extra_body,
@@ -5180,11 +5540,11 @@ def _install_min_request_patches(
             choice = response.choices[0]
             message = choice.message
             finish_reason = getattr(choice, "finish_reason", None)
-            return (
+            return result((
                 message.content or "",
                 finish_reason,
                 getattr(message, "refusal", None),
-            )
+            ))
 
         request_state["request_batch_callback"] = request_batch
         request_state["openai_translator"] = instance
@@ -5305,7 +5665,6 @@ def _install_min_request_patches(
                     )
                     fragment_type = packed_item.get("fragment_type")
                     fragment_group = packed_item.get("fragment_group")
-                    fragment_sibling = packed_item.get("fragment_sibling_id")
                     fragment_index = packed_item.get("fragment_index")
                     position = positions_by_paragraph.get(id(paragraph))
                     previous_context = ""
@@ -5681,6 +6040,7 @@ def _install_min_request_patches(
                         # is only logged once the text is really in the paragraph.
                         request_state.setdefault("accepted_outputs", {})[id(paragraph)] = {
                             "text": translated_text,
+                            "kept_verbatim": bool(checks.get("kept_verbatim")),
                             "translate_input": translate_input,
                             "source": str(source_text or ""),
                             "metadata": metadata,
@@ -6708,6 +7068,11 @@ def _install_min_request_patches(
             )
             pbar = first_args[1] if len(first_args) > 1 else None
 
+            sheet_metadata = _download_sheet(docs)
+            identifiers = {}
+            for page in docs.page:
+                identifiers.update(body_layout.drawn_identifiers(page))
+
             def prepare_paragraph(item: dict[str, Any]) -> Any:
                 paragraph = item["paragraph"]
                 paragraph_id = id(paragraph)
@@ -6719,10 +7084,14 @@ def _install_min_request_patches(
                     return None, None
                 if (
                     id(paragraph) in request_state["reference_paragraph_ids"]
+                    or paragraph_id in request_state.get("example_value_ids", ())
+                    or paragraph_id in sheet_metadata
                     or id(paragraph) in repeated_marginal_ids
                     or _paragraph_is_marginal_or_stamp(paragraph, item["page"])
-                    or _is_first_page_author_block(paragraph, item["position"][0])
+                    or _is_first_page_author_block(
+                        paragraph, 0 if sheet_metadata and item["position"][0] == 1 else item["position"][0])
                     or _is_publisher_masthead(paragraph, item["position"][0])
+                    or _literal_training_example(paragraph.unicode)
                 ):
                     request_state["preserved_paragraph_ids"].add(id(paragraph))
                     if pbar is not None:
@@ -6736,6 +7105,16 @@ def _install_min_request_patches(
                     item["page_font_map"],
                     item["xobj_font_map"],
                 )
+                if (isinstance(result, (tuple, list))
+                        and len(result) >= 2 and isinstance(result[0], str) and hasattr(result[1], "unicode")):
+                    revised = _technical_spacing(result[0])
+                    if paragraph_id in identifiers:
+                        revised = body_layout.prepare_identifiers(revised, identifiers[paragraph_id])
+                    if revised != result[0]:
+                        prepared_input = copy.copy(result[1])
+                        prepared_input.unicode = revised
+                        item["tracker"].set_input(revised)
+                        result = (revised, prepared_input, *result[2:])
                 if (not isinstance(result, (tuple, list)) or not result or result[0] is None) and pbar is not None:
                     pbar.advance(1)
                 return result
@@ -6922,6 +7301,7 @@ def _install_min_request_patches(
                 {
                     "event": "paragraph_classification",
                     "blank_style_pairs_removed": request_state.get("blank_style_pairs_removed", 0),
+                    "plain_style_pairs_removed": request_state.get("plain_style_pairs_removed", 0),
                     "paragraphs": classify_paragraphs(
                         docs, original_paragraph_state, api_key, output_checks=True
                     ),
@@ -6951,7 +7331,7 @@ def _install_min_request_patches(
         _load_helper("ztf_split_variants").install(
             lambda event: _write_job_log(request_state, event, api_key),
             precompute_source=precompute_source,
-            fix_generated_cmaps=_reproduce_generated_cmaps,
+            fix_generated_cmaps=_load_helper("ztf_pdf_text").reproduce_generated_cmaps,
         )
 
 
@@ -7136,8 +7516,13 @@ def _postprocess_mono(
                 with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(output_pdf)),
                                                  prefix=".ztf-", suffix=".tmp", delete=False) as file:
                     temporary = file.name
+                # Reuse identical font and image streams. Object streams (PDF
+                # 1.5+) also reduce the cost of thousands of small dictionaries.
+                current_format = output.metadata.get("format") or ""
+                packed = bool(re.match(r"^PDF (?:1\.[5-9]|2\.)", current_format))
                 _load_helper("ztf_timing").call("ztf_babeldoc_runner.mono_postprocess.save",
-                                               output.save, temporary, garbage=3, deflate=True)
+                                               output.save, temporary, garbage=4, deflate=True,
+                                               use_objstms=int(packed))
         if temporary is not None:
             with pymupdf.open(temporary, filetype="pdf") as check:
                 if not pages or len(check) != pages or check.is_repaired:
@@ -7392,34 +7777,27 @@ def _normalize_split_layout_geometry(
                 return [round(rect.x0, 3), round(rect.y0, 3),
                         round(rect.x1, 3), round(rect.y1, 3)]
 
-            paragraphs = []
-            for paragraph in entry.get("paragraphs", []):
-                item = dict(paragraph)
-                box = convert(item.get("box"))
-                if box is None:
-                    counts["dropped_paragraphs"] += 1
-                    continue
-                item["box"] = box
-                if item.get("output_box") is not None:
-                    item["output_box"] = convert(item["output_box"])
-                    if item["output_box"] is None:
-                        counts["dropped_output_boxes"] += 1
-                paragraphs.append(item)
-            layouts = []
-            for layout_item in entry.get("layouts", []):
-                item = dict(layout_item)
-                box = convert(item.get("box"))
-                if box is None:
-                    counts["dropped_layouts"] += 1
-                    continue
-                item["box"] = box
-                layouts.append(item)
+            def normalized_boxes(group):
+                result = []
+                for original in entry.get(group, []):
+                    item = dict(original)
+                    item["box"] = convert(item.get("box"))
+                    if item["box"] is None:
+                        counts[f"dropped_{group}"] += 1
+                        continue
+                    if item.get("output_box") is not None:
+                        item["output_box"] = convert(item["output_box"])
+                        if item["output_box"] is None:
+                            counts["dropped_output_boxes"] += 1
+                    result.append(item)
+                return result
+
             entry.update({
                 "width": round(page.rect.width, 3),
                 "height": round(page.rect.height, 3),
                 "rotation": int(page.rotation or 0),
-                "paragraphs": paragraphs,
-                "layouts": layouts,
+                "paragraphs": normalized_boxes("paragraphs"),
+                "layouts": normalized_boxes("layouts"),
             })
             if entry["rotation"]:
                 counts["rotated_pages"] += 1
@@ -7968,6 +8346,8 @@ def main() -> int:
 
     # Remove the key before BabelDOC starts multiprocessing children so they do not inherit it.
     api_key = os.environ.pop("ZTF_OPENAI_API_KEY", "")
+    want_directml = os.environ.pop("ZTF_DIRECTML", "0") == "1"
+    directml = want_directml and _load_helper("ztf_layout_runtime").activate_directml()
     engine = os.environ.pop("ZTF_TRANSLATION_ENGINE", "api")
     subscription = None
     if engine == "codex":
@@ -8105,6 +8485,8 @@ def main() -> int:
         "request_budget": request_budget,
         "subscription": subscription,
         "subscription_model": helper.MODEL if subscription else None,
+        "subscription_workers": (helper.MAX_WORKERS
+                                 if subscription and os.environ.get("ZTF_CODEX_PARALLEL") == "1" else 1),
         # The provider's token-limit parameter, learned by the plugin's
         # connection test; requests still adapt if the provider rejects it.
         "token_param": token_param if token_param in TOKEN_LIMIT_PARAMETERS else "max_tokens",
@@ -8119,7 +8501,8 @@ def main() -> int:
         "notify_request_finish": notify_request_finish,
         "notify_progress": notify_translation_progress,
     }
-    with _timing_lifecycle(state, request_state, api_key) as timing_session, _figure_background_lifecycle(request_state):
+    with (_timing_lifecycle(state, request_state, api_key) as timing_session,
+          _figure_background_lifecycle(request_state), contextlib.ExitStack() as resources):
         _write_job_log(
             request_state,
             {
@@ -8132,6 +8515,11 @@ def main() -> int:
             },
             api_key,
         )
+
+        if "--working-dir" in sys.argv and "--files" in sys.argv:
+            chart_count = resources.enter_context(_load_helper("ztf_dense_plots").prepared_input(sys.argv))
+            if chart_count:
+                _write_job_log(request_state, {"event":"dense_marker_layers", "count":chart_count}, api_key)
 
         def create_progress_handler(config: Any, show_log: bool = False):
             del config, show_log
@@ -8222,7 +8610,21 @@ def main() -> int:
 
             if timing_session is not None:
                 timing_session.refresh()
-            babeldoc_main.cli()
+            detector = None
+            if sys.platform == "win32":
+                try:
+                    from babeldoc.docvision import doclayout as detector
+                except ImportError:
+                    pass
+            with _layout_runtime(detector, os.cpu_count(), directml=directml) as tuning:
+                try:
+                    babeldoc_main.cli()
+                finally:
+                    if want_directml and not directml:
+                        tuning["fallback"] = True
+                    if tuning:
+                        event = "layout_directml" if tuning.get("accelerated_pages") else "layout_cpu"
+                        _write_job_log(request_state, {"event":event, **tuning}, api_key)
             exit_code = 0
         except SystemExit as error:
             if error.code is None:

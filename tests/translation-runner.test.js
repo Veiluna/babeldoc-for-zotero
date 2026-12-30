@@ -156,6 +156,10 @@ function makeHarness(options = {}) {
     ZoteroTranslateFilesInstaller: {
       async isReady() { return true; },
       async ensureReady() { return pythonPath; },
+      async ensureDirectML() {
+        assert.equal(options.useDirectML,true);
+        return !options.noGPU;
+      },
     },
     ChromeUtils: {
       importESModule(uri) {
@@ -183,6 +187,8 @@ function makeHarness(options = {}) {
             apiKey,
             model: "test-model",
             useCodex: options.useCodex,
+            useDirectML: options.useDirectML,
+            codexParallel: options.codexParallel !== false,
             preserveDenseVectors: options.preserveDenseVectors,
           };
           return values[name.slice(prefix.length)];
@@ -228,12 +234,9 @@ async function copiesResourcesLaunchesSafelyAndParsesProgress() {
   assert.equal(harness.copiedFiles.find(entry => entry[0] === "write-runner")[3], "utf-8");
   assert.ok(harness.copiedFiles.some(entry => entry[0] === "copy-input" && entry[2].endsWith("\\input.pdf")));
   const runnerDirectory = path.win32.dirname(harness.calls[0].arguments[0]);
-  for (const helperName of [
-    "ztf_inline_formulas.py", "ztf_style_guards.py", "ztf_body_layout.py",
-    "ztf_dense_plots.py",
-    "ztf_links.py",
-    "ztf_timing.py",
-  ]) {
+  const helpers = fs.readdirSync(path.join(__dirname, "../addon/content/python"))
+    .filter(name => name.endsWith(".py") && name !== "ztf_babeldoc_runner.py");
+  for (const helperName of helpers) {
     assert.ok(harness.copiedFiles.some(entry => entry[0] === "read-resource" &&
       entry[1].endsWith("content/python/" + helperName)), "读取 Python 辅助模块 " + helperName);
     assert.ok(harness.copiedFiles.some(entry => entry[0] === "write-runner" &&
@@ -270,6 +273,8 @@ async function copiesResourcesLaunchesSafelyAndParsesProgress() {
   assert.equal(call.environmentAppend, true);
   assert.equal(call.stderr, "pipe");
   assert.equal(result.outputPath, "C:\\Temp\\zotero-translate-files-test-job-id\\paper.zh.mono.pdf");
+  assert.equal(result.outputBytes, 800);
+  assert.ok(Number.isSafeInteger(result.exportMs) && result.exportMs >= 0);
   assert.equal(harness.progress.length, 1);
   assert.deepEqual(
     JSON.parse(JSON.stringify(harness.progress[0])),
@@ -605,9 +610,25 @@ async function fallsBackToAvailableOutputMode() {
   const usage = { input: 150, output: 81, cached: 45 };
   const codex = makeHarness({ useCodex: true, baseURL: "not-an-api", usage });
   const dual = await codex.runner.translate(codex.item, { outputMode: "dual" });
+  assert.equal(dual.outputBytes, 900);
   assert.deepEqual(JSON.parse(JSON.stringify(dual.codexUsage)), usage);
   const call = codex.calls[0];
   assert.equal(call.environment.ZTF_TRANSLATION_ENGINE, "codex");
+  assert.equal(call.environment.ZTF_CODEX_PARALLEL, "1");
+  assert.equal(call.environment.ZTF_DIRECTML,"0");
+  for(const noGPU of [true,false]){
+    const accel=makeHarness({useCodex:true,usage,useDirectML:true,noGPU});
+    await accel.runner.translate(accel.item);
+    assert.equal(accel.calls[0].environment.ZTF_DIRECTML,noGPU?"0":"1");
+    assert.equal(accel.calls[0].environment.ZTF_TRANSLATION_ENGINE,"codex");
+    assert.ok(!JSON.stringify(accel.calls[0]).includes(accel.apiKey));
+  }
+  const economy = makeHarness({ useCodex: true, codexParallel: false, usage });
+  await economy.runner.translate(economy.item);
+  assert.equal(economy.calls[0].environment.ZTF_CODEX_PARALLEL, "0");
+  const http = makeHarness({});
+  await http.runner.translate(http.item);
+  assert.equal(http.calls[0].environment.ZTF_CODEX_PARALLEL, "0");
   assert.ok(!call.environment.ZTF_OPENAI_API_KEY);
   assert.ok(!JSON.stringify(call).includes(codex.apiKey));
   assert.ok(!call.arguments.includes("test-model"));

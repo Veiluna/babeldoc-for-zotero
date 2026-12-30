@@ -10,9 +10,11 @@
 
 在 Zotero 里一键把外文 PDF 翻译成**保持原版式的简体中文 PDF**，也可以生成**分栏中英对照 PDF**。[BabelDOC](https://github.com/funstory-ai/BabelDOC) 在本机识别版面和排版。翻译可选本机 Codex 的 ChatGPT 订阅或自己的 OpenAI 兼容接口。
 
-当前版本：**1.1.0**　|　[下载最新版](https://github.com/Veiluna/babeldoc-for-zotero/releases/latest)　|　[更新日志](CHANGELOG.md)　|　[问题反馈](https://github.com/Veiluna/babeldoc-for-zotero/issues)　|　[English](#english)
+当前版本：**1.1.1**　|　[下载 1.1.1 安装包](https://github.com/Veiluna/babeldoc-for-zotero/releases/download/v1.1.1/babeldoc-for-zotero-1.1.1.xpi)　|　[更新日志](CHANGELOG.md)　|　[问题反馈](https://github.com/Veiluna/babeldoc-for-zotero/issues)　|　[English](#english)
 
-**已有 ChatGPT 订阅？** [用 Codex 翻译](#codex)只需在本机登录并勾选订阅选项，无需填写 API key。升级后原有 API 用户仍使用 API，直到手动切换。[查看两种模式的区别](#engines)
+**1.1.1 主要改进**　Codex 订阅模式可并行翻译，可选用显卡加速本机版面识别。修正部分图表、页码和竖排出版信息覆盖双栏正文的问题。阅读器改进在重新打开已有译本时生效，PDF 文件中的排版修正只对新生成的译本生效。
+
+**使用 ChatGPT 订阅**　按[配置步骤](#codex)登录本机 Codex 并勾选订阅选项，无需填写 API key。升级不会切换现有翻译服务。[查看两种模式的区别](#engines)
 
 > 从旧版 Translate Files for Zotero 升级：Zotero 会把本插件识别为新插件，设置会自动迁移；旧版 Translate Files for Zotero 需手动卸载。
 
@@ -20,9 +22,9 @@
 
 - **右键即译**：在 PDF 附件上右键 → **BabelDOC for Zotero** → **翻译成中文 PDF** 或 **生成双语对照 PDF**。只在你点击时运行，不会自动翻译。
 - **保持版式**。正文优先沿用原字号，标题和图表题注随文翻译。图表内部保留原图、坐标轴和图例。插件会根据译后位置恢复文献、图表和外部链接。
-- **分栏双语对照**：双栏论文的每一页拆成“左栏英文 | 左栏中文”和“右栏英文 | 右栏中文”两页；单栏文档输出“原文整页 + 中文整页”。中文放不下时页面加高，字号不变。在 Zotero 阅读器里拖选时，英文侧和中文侧互不混入。
+- **分栏双语对照**　双栏论文按原文左右栏分别生成两张中英对照页，单栏文档按原文整页和译文整页交替排列。排版时先调整行距，必要时局部调整字号或延长页面。Zotero 阅读器支持单侧拖选。
 - **自动导入**：译本作为新附件放到原条目下，标题为“原标题（中文译本）”或“原标题（中英对照）”，原 PDF 不变。
-- **省请求**：整篇文档按阅读顺序合并成尽量少的请求发送，适合有次数限制的接口。
+- **合并请求**　按阅读顺序组批。订阅模式默认允许并行，最多同时处理四批。额度有限时，可关闭并行来减少每批重复携带的上下文。
 - **失败也有结果**：个别段落翻译失败时保留原文并照常导入译本，完成提示会标明有多少段没译好，诊断日志里有页码。
 - **一键安装环境**：首次启动时自动下载所需的 Python 和 BabelDOC，无需手动安装 Python 或 Miniconda。
 
@@ -61,7 +63,7 @@
 | --- | --- | --- |
 | 使用条件 | 本机 Codex 已用 ChatGPT 登录，账号有相应模型权限 | 填写兼容 Chat Completions 的地址、密钥和模型名 |
 | 额度来源 | 使用当前账号的 Codex 用量，受套餐和工作区策略限制 | 使用所填服务商的额度，按该服务商规则计费 |
-| 模型 | 1.1.0 使用 `gpt-6-luna`，低推理强度 | 使用设置里的模型，由服务商决定可用范围 |
+| 模型 | 使用 `gpt-6-luna`，低推理强度 | 使用设置里的模型，由服务商决定可用范围 |
 | 文本去向 | 本机客户端将提示词和待译段落发给 Codex 服务 | 插件将提示词和待译段落发给指定接口 |
 | 连接与故障 | 每批启动临时会话，翻译前核对登录。登录、额度或调用出错时停止，不自动切到 API | 可以测试连接。部分临时故障会重试，鉴权失败或余额不足时需检查服务商账户 |
 | 耗时 | 包含客户端启动、上下文和整批生成时间，长文可能更慢 | 主要取决于接口速度、批次和补译次数 |
@@ -70,7 +72,20 @@
 
 订阅完成提示中的输入和输出 token 来自客户端，输入包含上下文和缓存。补译也会占用额度。账号用量与其他会话共享，不能按 token 数直接推算剩余篇数。详见 [Codex 套餐与用量](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)及 [ChatGPT 与 API 分开计费的说明](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform)。
 
-### 同一原稿的两次导出
+### 从开始翻译到导入 Zotero 的实测时间
+
+下表来自 Windows 和 Zotero 10.0.11 上的订阅翻译，采用同一原稿、同一输出方式，比较 1.1.1 开发期间的不同构建。每个数字对应一次实际生成。首次环境安装不计入耗时。
+
+| 样本 | 输出 | 较早构建 | 后续构建 | 后续文件大小 |
+| --- | --- | ---: | ---: | ---: |
+| BLEU | 16 页双语 | 125.9 秒 | 101.0 秒 | 0.61 MB |
+| NumPy | 19 页中文 | 175.0 秒 | 113.6 秒 | 1.73 MB |
+| UniversalRAG | 58 页双语 | 241.0 秒 | 208.2 秒 | 5.33 MB |
+| NetPrompt | 12 页双语 | 123.3 秒 | 131.0 秒 | 2.50 MB |
+
+网络等待、补译段数和原稿复杂度都会影响总耗时。NetPrompt 后一次保留了前次遗漏的实验数值，但总时间有所增加。分栏论文仍建议抽查图注、表格、公式及引用落点。
+
+### 1.1.0 的订阅与历史 API 导出记录
 
 | 样本 | Codex 订阅耗时 | 历史 API 耗时 | 订阅译本 | 历史 API 译本 |
 | --- | ---: | ---: | ---: | ---: |
@@ -86,14 +101,24 @@
 | 设置项 | 说明 |
 | --- | --- |
 | 使用本机 Codex 的 ChatGPT 订阅翻译 | 勾选后停用下方 API 输入和连接测试，保留已保存的配置。取消勾选可恢复 API 模式。已有用户升级时默认沿用原模式。 |
+| 用 Codex 并行翻译 | 默认开启。插件按实际待译文字量选择单批或同时翻译两至四批，并尽量将跨页、跨栏续句放在同一批。短篇论文也可能分批。每批都要带上必要的上下文。剩余额度紧张时可取消勾选，按顺序处理。此开关不影响 API 模式。 |
 | 接口地址 | 例如 `https://api.example.com/v1`。也可以直接填完整的 `.../chat/completions` 地址。地址里不要带 `?` 查询参数。 |
 | API key | 接口服务商提供的密钥。 |
 | 模型名 | 服务商支持的模型名称。 |
 | 翻译参考文献 | 默认关闭，参考文献保留原文。 |
 | 密集散点图保留全部矢量 | 默认仅对符合条件的超密集数据点使用高分辨率透明图层，文字与坐标轴仍可放大。需要编辑图形或高倍率查看细节时勾选，重新生成 PDF 后生效。 |
+| 使用本机显卡加速版面识别（DirectML） | Windows x64 可选，默认关闭。首次启用后翻译时从 PyPI 下载约 25 MB 的独立组件。显卡不支持或组件加载失败时用 CPU 继续识别。 |
 | 下载源 | 默认国内镜像，也可切换为官方源。 |
 
 **API 模式**　填好后点 **测试连接**，插件会发送一条很短的测试请求。环境损坏时可以点 **修复环境**，它会删除整个运行环境后重新安装。
+
+### 本地版面识别加速
+
+在设置的环境选项中勾选 **使用本机显卡加速版面识别（DirectML）**，对下一次任务生效。插件校验并安装独立的 [ONNX Runtime DirectML 1.24.4](https://pypi.org/project/onnxruntime-directml/1.24.4/)，保留原 CPU 运行环境。取消勾选即可恢复 CPU。下载源设置仍用于基础环境，显卡组件使用固定的 PyPI 官方发行包。
+
+两种方式都在本机逐页识别标题、栏、图表和正文，使用相同的版面模型。显卡只负责版面检测。Codex 订阅与 API 模式都可配合使用，原有服务地址、密钥和模型设置不受影响。
+
+在 Radeon 780M 和 Ryzen 7 8745H 上，对 28 份原稿的 394 页独立检测。CPU 和显卡都得到 5,288 个区域，类别和顺序一致。仅推理耗时分别为 186.2 秒和 80.6 秒。此对照不含下载、网络翻译、补译、生成 PDF 与导入时间，实际收益因设备、文档和驱动而异。
 
 ## 使用
 
@@ -117,6 +142,8 @@
 - 中英文行的基线只是近似对齐（[#63](https://github.com/Veiluna/babeldoc-for-zotero/issues/63)）。
 - 目前只支持 Windows。
 - 分栏 PDF 会在两页共享跨栏图表。仅在能定位到可见内容时恢复链接。原文件中没有点击面积的链接、共享区域中已被中文替换的英文入口不保证可单独点击。
+- 图表密集的页面仍可能翻页较慢。复杂文献的同年引用、换行网址和跨页脚注可能有跳转或复制问题。请对照原稿核验关键数值与公式。
+- 连续打开并关闭许多 PDF 后，部分 Zotero 环境的内存占用会增加。启用和停用本插件的阅读增强时均有观察到。
 
 ## 隐私与 API key
 
@@ -145,6 +172,17 @@
 
 ## 参与开发
 
+按每份译本单独验收，满分 200 分。版面与字形占 48 分，正文完整性占 32 分，数字、公式和图表占 26 分，生成至导入的耗时占 28 分，文件大小占 12 分。其余 54 分用于衡量首屏、查找、索引、翻页、滚动、链接跳转和选文。总分达到 180、实测数据齐全、没有严重问题和待核项目才算通过。
+
+用 [PDF 检查脚本](tests/pdf_delivery_audit.py) 对照原稿、成品和本次日志，再用 [评分脚本](tests/pdf_delivery_score.py) 合并同一份 PDF 的 Zotero 测量结果。保留首次导出结果。运行以下命令不会发起翻译，检查单语版时去掉 `--dual` 和 `--selection-checks drag.json`。
+
+```powershell
+python tests/pdf_delivery_audit.py original.pdf translated.pdf audit.json --dual --log run.jsonl
+python tests/pdf_delivery_score.py audit.json --run run.json --reader reader.json --startup startup.json --selection-checks drag.json
+```
+
+没有对应的实机记录时，评分报告只显示已经检查的项目和缺测项。PDF 引擎的离线绘制时间不能直接代替 Zotero 内的翻页耗时。段落匹配可以发现内容缺失，译文语义还需要人工核对。
+
 欢迎通过 [Issues](https://github.com/Veiluna/babeldoc-for-zotero/issues) 反馈问题。测试在 `tests/` 下：Node 测试用 `node tests/<文件>.test.js` 逐个运行，Python 测试用 `python tests/<文件>.py` 运行。
 
 ## 许可证与致谢
@@ -157,6 +195,8 @@
 
 - For subscription mode, install Codex on Windows and choose **Sign in with ChatGPT**. Run `codex login status` and check for `Logged in using ChatGPT`. Under **Zotero → Settings → BabelDOC for Zotero**, select **Translate with your ChatGPT subscription via local Codex**. The API fields and test button are disabled while this option is selected.
 - For API mode, clear that checkbox and enter your service URL, API key and model. Your API provider bills these requests separately. Subscription mode starts a temporary Codex session for each batch and can take longer. Both modes use the same local PDF layout engine.
+- Version 1.1.1 can split a document into two to four concurrent Codex batches based on the amount of text. Each batch adds context and may increase subscription usage. Clear **Translate in parallel with Codex** to run sequentially. The plugin keeps your API settings when you change modes.
+- On Windows x64, you can enable **Accelerate page layout detection with the local GPU (DirectML)**. This option is off by default. The first translation after enabling it downloads a separate, verified 25 MB runtime from PyPI. Both translation modes use the same local layout model. Disable the option to return to the CPU runtime.
 - Right-click a PDF attachment → **BabelDOC for Zotero** → *Translate to Chinese PDF* or *Generate bilingual PDF*.
 - The bilingual output places each column's English and Chinese side by side. Captions are translated, while axes, legends and table cells retain the original text. Links and bookmarks are remapped where their targets can be identified.
 - The plugin can render exceptionally dense point layers as high-resolution transparent images. Select **Keep dense scatter plots fully vector** before translating if you need to edit the vector graphics or zoom in closely.

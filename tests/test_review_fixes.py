@@ -83,6 +83,12 @@ def test_first_page_author_block_is_preserved():
         "a Institute of Geospatial Information, Engineering University, Zhengzhou, China "
         "b National Key Laboratory of Information, Beijing, China",
         "∗ Corresponding authors. E-mail addresses: jane@uni.edu (J. Doe), sam@uni.edu (S. Lee).",
+        "S. JANE MILLER, The University of Toronto, Canada",
+        "CAROL LI, Example University, USAJULIAN WU, South Foo-bar University, UK",
+        "VAN-HOANG LEE, The University of New South Wales, Australia",
+        "Jane A. Miller1, Émile Duval2, and Peter Jones3",
+        "Authors’ addresses: Jane Doe, Example University, j.doe@uni.edu; "
+        "Smith Joe, Other University, sj@edu.org.",
     ):
         assert runner._is_first_page_author_block(_paragraph(metadata, 100, 130), 0)
     top = _paragraph("Contents lists available at Example Press Example Journal journal homepage: www.example.org/papers", 700, 780)
@@ -99,8 +105,29 @@ def test_first_page_author_block_is_preserved():
         "Model Analysis, Data Preparation and Evaluation",
         "a Institute of Materials, The University of Wales. Our work uses data from the UK.",
         "Corresponding authors. E-mail addresses: t@uni.edu. Our results are as follows.",
+        "FOO BAR, the University of Oxford provided a different result",
+        "Jane A. Miller1 and Peter Jones3 discuss the experimental results",
+        "Authors’ addresses: a@foo.edu and b@foo.edu. The software computes a new score.",
     ):
         assert not runner._is_first_page_author_block(_paragraph(text, 640, 675), 0), text
+
+
+def test_download_sheet_metadata_does_not_swallow_the_real_title_or_prose():
+    rows = [_paragraph(t, 500, 520) for t in (
+        "Latest updates: https://example.org/doi/10.1234/123",
+        "RESEARCH-ARTICLE Tracking Experimental Error With Applications",
+        "PDF Download 123.pdf 10 June 2024",
+        "Citation in BibTeX format",
+        "Open Access Support provided by: Example University",
+        "We show that small differences change the output.",
+    )]
+    pages = [SimpleNamespace(pdf_paragraph=rows), SimpleNamespace(pdf_paragraph=[
+        _paragraph("Tracking Experimental Error With Applications", 700, 730, "title")])]
+    self_doc = SimpleNamespace(page=pages)
+    assert runner._download_sheet(self_doc) == {id(rows[i]) for i in (0, 2, 3, 4)}
+    assert not runner._download_sheet(SimpleNamespace(page=[pages[0]]))
+    pages[1].pdf_paragraph[0].unicode = "Different text"
+    assert not runner._download_sheet(self_doc)
 
 
 def test_repeated_running_headers_are_preserved_even_when_labeled_body_text():
@@ -468,6 +495,14 @@ def test_reference_region_ends_at_numbered_and_titled_sections():
         reference_ids = runner.collect_reference_paragraph_ids(document, False)
         assert id(paragraphs[1]) in reference_ids, end_heading
         assert id(paragraphs[3]) not in reference_ids, f"text after {end_heading!r} must be translated"
+    for title in ("A. Supplemental Measurements", "B.1. Data Layout", "C. Results", "A Further Examples",
+                  "8 Supplemental Material", "VII. Supplementary Information"):
+        document, rows = _reference_document(["References", "K. Author, Book, 2019.", title, "Body text."])
+        rows[2].layout_label = "title"
+        assert id(rows[-1]) not in runner.collect_reference_paragraph_ids(document,False), title
+    document, rows = _reference_document(["References", "A. Example", "Book, 2024."])
+    rows[1].layout_label = "plain text"
+    assert id(rows[-1]) in runner.collect_reference_paragraph_ids(document,False)
 
 
 def test_bare_style_tags_are_rejected():
@@ -482,6 +517,12 @@ def test_bare_style_tags_are_rejected():
 
 
 def test_body_text_near_the_page_top_is_not_a_stamp():
+    footer = _paragraph("Ng, L. (2023). A short article. Software Journal 11(12). https://doi.org/10.1234/example.",28,45)
+    assert runner._paragraph_is_marginal_or_stamp(footer,_page([footer]))
+    footer.box.y,footer.box.y2=380,400
+    assert not runner._paragraph_is_marginal_or_stamp(footer,_page([footer]))
+    normal = _paragraph("In 2019 we read a paper available from https://doi.org/10.1234/ex.",33,49)
+    assert not runner._paragraph_is_marginal_or_stamp(normal,_page([normal]))
     page = _page([])
     # Reviewer's case: a body paragraph whose box reaches into the top band.
     body = _paragraph("We downloaded the datasets and compared their features in our experiments.", 665, 734)
@@ -761,6 +802,7 @@ def test_other_errors_are_not_retried_and_the_slot_is_counted_once():
 
 if __name__ == "__main__":
     test_first_page_author_block_is_preserved()
+    test_download_sheet_metadata_does_not_swallow_the_real_title_or_prose()
     test_chinese_body_gaps_are_removed_without_touching_math_or_names()
     test_isolated_invalid_json_rows_quarantine_only_the_bad_object()
     test_request_evidence_includes_transport_time_without_provider_text()

@@ -773,11 +773,13 @@ var ZoteroTranslateFilesQueue = (function () {
         var logPathText = "";
         var preservationText = "";
         var linkWarningText = "";
+        var metricsText = "";
         var applyCompletionText = function () {
           if (!entry.window || entry.window.closed || !entry.itemProgress) return;
           try {
             entry.itemProgress.setText(
               completionText + tableWarningText
+                + (metricsText ? "\n" + metricsText : "")
                 + (degradedWarningText ? "\n" + degradedWarningText : "")
                 + (logPathText ? "\n" + logPathText : "")
                 + (preservationText ? "\n" + preservationText : "")
@@ -788,6 +790,19 @@ var ZoteroTranslateFilesQueue = (function () {
           }
         };
         entry.itemProgress.setText(completionText);
+        if (Number.isSafeInteger(job.exportMs) && job.exportMs >= 0 &&
+            Number.isSafeInteger(job.outputBytes) && job.outputBytes > 0) {
+          var seconds = Math.floor(job.exportMs / 1000);
+          var elapsed = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+          var size = job.outputBytes < 1000000
+            ? Math.max(1, Math.round(job.outputBytes / 1000)) + " kB"
+            : (job.outputBytes / 1000000).toFixed(2) + " MB";
+          formatFluentValue("babeldoc-for-zotero-progress-summary", { elapsed:elapsed, size:size })
+            .then(function (text) {
+              metricsText = text;
+              applyCompletionText();
+            });
+        }
         if (linkWarning) {
           formatLinkWarning(linkWarning).then(function (text) {
             linkWarningText = text;
@@ -876,6 +891,8 @@ var ZoteroTranslateFilesQueue = (function () {
         outputMode: job.outputMode,
       });
       translationWarning = translationResult && translationResult.warning;
+      job.exportMs = translationResult && translationResult.exportMs;
+      job.outputBytes = translationResult && translationResult.outputBytes;
       if (job.useCodex && translationResult) job.codexUsage = translationResult.codexUsage;
       translationLogPath = translationResult && translationResult.logPath;
       if (translationLogPath) job.logPath = translationLogPath;

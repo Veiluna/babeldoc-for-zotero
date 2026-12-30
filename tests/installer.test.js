@@ -224,6 +224,12 @@ function makeHarness(options = {}) {
       } else if (args[0] === "-c" && args[1].includes("import babeldoc.main")) {
         exitCode = packageInstalled && !wrongPackageVersion ? 0 : 1;
         if (exitCode) stderr = "AssertionError: unexpected package version\n";
+      } else if (args[0] === "pip" && args.includes("--target")) {
+        const target = args[args.indexOf("--target")+1];
+        if (options.layoutDownloadFails) exitCode=1;
+        else files.set(target + "\\onnxruntime\\__init__.py", true);
+      } else if (args[0] === "-I" && joinedArgs.includes("DmlExecutionProvider")) {
+        if (options.layoutProbeFails) exitCode=1;
       } else if (args[0] === "pip") {
         if (options.failPipOnce && !failedPip) {
           failedPip = true;
@@ -380,10 +386,37 @@ function makeHarness(options = {}) {
   };
 }
 
+async function directMLIsOptionalAndCannotReplaceTheCpuPackage() {
+  const previousInstaller={__moduleVersion:3,isInstalling:()=>false};
+  const h=makeHarness({existingEnvironment:true,previousInstaller});
+  assert.notEqual(h.installer,previousInstaller,"A hot upgrade must load the new layout provider");
+  h.dirs.push(h.base);
+  const root=h.base+"\\directml-1.24.4";
+  assert.equal(await h.installer.ensureDirectML({}),true);
+  assert.equal(await h.installer.ensureDirectML({}),true);
+  const calls=h.calls.filter(c=>c.arguments.includes("--target"));
+  assert.equal(calls.length,1);
+  const args=calls[0].arguments;
+  assert.equal(args[args.indexOf("--target")+1],root);
+  for(const arg of ["--no-deps","--no-index","--require-hashes","--only-binary"])assert.ok(args.includes(arg));
+  assert.ok(args.some(t=>/https:\/\/files\.pythonhosted\.org\/.+cp312-cp312-win_amd64\.whl#sha256=[a-f0-9]{64}$/.test(t)));
+  assert.equal(h.removeCalls.length,0);
+  assert.ok(h.textFiles.has(root+"\\ready"));
+  for(const opt of [{layoutProbeFails:true},{layoutDownloadFails:true},{architecture:"arm64"}]){
+    const bad=makeHarness({existingEnvironment:true,...opt});
+    bad.dirs.push(bad.base);
+    assert.equal(await bad.installer.ensureDirectML({}),false);
+    assert.ok(!bad.textFiles.has(root+"\\ready"));
+    if(opt.architecture)assert.equal(bad.calls.length,0);
+    assert.ok(bad.files.has(h.base+"\\env\\Scripts\\python.exe"));
+  }
+  await assert.rejects(h.installer.ensureDirectML({signal:{aborted:true}}),/取消/);
+}
+
 async function pureConfigurationAndReadiness() {
   const harness = makeHarness();
   const test = harness.installer._test;
-  assert.equal(harness.installer.__moduleVersion, 3);
+  assert.equal(harness.installer.__moduleVersion, 4);
   const installAbortController = harness.installer.createInstallAbortController();
   assert.equal(installAbortController.signal.aborted, false);
   installAbortController.abort();
@@ -1067,6 +1100,7 @@ async function environmentCheckReportsAndCancels() {
 
 (async () => {
   await pureConfigurationAndReadiness();
+  await directMLIsOptionalAndCannotReplaceTheCpuPackage();
   await missingLocalAppDataFailsClearly();
   await hashMismatchRejectsAndRemovesTheWheel();
   await concurrentInstallAndRetryResumeAtFailedStep();

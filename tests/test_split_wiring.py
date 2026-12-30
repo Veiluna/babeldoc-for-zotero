@@ -224,6 +224,35 @@ class SplitWiringTests(unittest.TestCase):
         self.assertEqual(counts["malformed_boxes"], 1)
         self.assertEqual(counts["dropped_output_boxes"], 1)
 
+    def test_formula_reflow_does_not_move_the_source_or_invalidate_source_work(self):
+        import ztf_split_precompute as precompute
+
+        def box(x, y, x2, y2):
+            return types.SimpleNamespace(x=x, y=y, x2=x2, y2=y2)
+
+        equation = types.SimpleNamespace(class_name="isolate_formula", box=box(70, 410, 400, 446))
+        bounds = types.SimpleNamespace(box=box(0, 0, 612, 792))
+        page = types.SimpleNamespace(cropbox=bounds, mediabox=bounds, pdf_paragraph=[],
+                                     page_layout=[equation])
+        document = types.SimpleNamespace(page=[page])
+        snapshot = runner._split_source_snapshot(document)
+        with pymupdf.open(self.source) as pdf:
+            pdf[0].set_cropbox(pymupdf.Rect(12, 20, 575, 762))
+            pdf.saveIncr()
+
+        def export():
+            pages = runner._split_layout_pages(document, snapshot, set())
+            return runner._normalize_split_layout_geometry({"version": 1, "pages": pages}, self.source)[0]
+
+        before = export()
+        equation.box.y -= 12
+        equation.box.y2 -= 12
+        after = export()
+        self.assertEqual(precompute.source_inputs(before, []), precompute.source_inputs(after, []))
+        formula = after["pages"][0]["layouts"][0]
+        self.assertEqual(formula["box"], [58, 326, 388, 362])
+        self.assertEqual(formula["output_box"], [58, 338, 388, 374])
+
     def test_layout_pages_use_source_boxes(self):
         class Box:
             def __init__(self, x, y, x2, y2):

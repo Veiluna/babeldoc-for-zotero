@@ -22,7 +22,7 @@ _HOOKS = {
     'ztf_split_variants': ('create_variants', '_copy_render_page', '_isolate_form_streams',
                            'render_variants', 'inject_background_sequence', 'inject_backgrounds'),
     'ztf_split_compose': ('analyze_source', 'build_lines', 'read_pdf_evidence', 'classify_margins',
-                          'body_starts', 'column_translation', 'column_origin_status', '_owners',
+                          'body_starts', 'column_origin_status', '_owners',
                           '_layer', '_filter', '_content_boxes', '_text_boxes', '_selection',
                           '_embed_full', '_record', '_whole_pages', '_write_layout',
                           '_rebuild_split_navigation', '_rebuild_split_links', '_rebuild_split_toc',
