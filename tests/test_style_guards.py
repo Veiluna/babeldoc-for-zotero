@@ -137,6 +137,36 @@ def test_structural_failure_only_covers_restore_and_placeholder_problems() -> No
     assert not runner._is_structural_quality_failure({"fragment_group_invalid": True})
 
 
+def test_drop_only_verified_default_ink_runs_without_changing_text_or_placeholders():
+    from copy import deepcopy
+    def ordinary(index, body, state="0 g 0 G", face="regular", size=9):
+        p = rich(index, body, state)
+        p.composition.pdf_style.font_id = face
+        p.composition.pdf_style.font_size = size
+        return p
+    parts = [
+        ordinary(1,"Plain", "0.5 1 0 0.15 k 0.5 1 0 0.15 K 0 g 0 G"),
+        ordinary(3,"bold",face="bold"), ordinary(5,"small",size=6),
+        ordinary(7,"Link", "0 0 1 rg"), ordinary(9,"[12]"),
+        ordinary(11,"draw", "0.2 w 0 g 0 G"), ordinary(13,"unknown","/GS0 gs"),
+        ordinary(15,"Reserved"), ordinary(17,"wrong"), ordinary(19,"a", "0 0 1 rg 0 G"),
+    ]
+    encoded = [p.left_placeholder + guards._span_text(p) + p.right_placeholder for p in parts]
+    text = " ".join(encoded).replace("wrong", "different")+" {v21}"
+    reference = SimpleNamespace(unicode=text, placeholders=parts+[formula("v21")],
+        base_style=SimpleNamespace(font_id="regular", font_size=9, graphic_state=None),
+        original_placeholder_tokens={parts[7].left_placeholder:1})
+    clean = guards.prune_default_styles(reference)
+    assert clean is not reference and reference.unicode == text
+    assert clean.unicode == text.replace(encoded[0],"Plain")
+    assert clean.placeholders == reference.placeholders[1:]
+    assert guards.prune_default_styles(clean) is clean
+    different_base=deepcopy(reference)
+    different_base.base_style.graphic_state=SimpleNamespace(passthrough_per_char_instruction="0 0 1 rg")
+    assert guards.prune_default_styles(different_base) is different_base
+    assert guards.prune_default_styles(None) is None
+
+
 def test_empty_style_runs_are_pruned_before_prompt_and_keep_the_gap() -> None:
     word, blank, blue, fx = rich(1, "Name"), rich(3, " "), rich(5, "7", "0 0 1 rg"), formula("v7")
     original = SimpleNamespace(
@@ -185,4 +215,5 @@ if __name__ == "__main__":
     test_structural_failure_only_covers_restore_and_placeholder_problems()
     test_style_related_issue_selects_simplification_only_for_styles()
     test_empty_style_runs_are_pruned_before_prompt_and_keep_the_gap()
+    test_drop_only_verified_default_ink_runs_without_changing_text_or_placeholders()
     print("style guard regression cases passed")

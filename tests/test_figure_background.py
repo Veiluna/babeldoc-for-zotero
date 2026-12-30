@@ -56,6 +56,148 @@ def page():
 
 
 class FigureBackgroundTests(unittest.TestCase):
+    def test_page_clip_can_confine_a_wide_path_without_an_xobject(self):
+        import pymupdf as pdf
+        with pdf.open() as src:
+            original = src.new_page(width=600,height=800)
+            ref = src.get_new_xref()
+            src.update_object(ref,"<<>>")
+            # Both a chart backdrop and a true full-width rule extend across
+            # the centre. Only the first has a graphics-state clipping path.
+            src.update_stream(ref,b"q 333 510 188 96 re W n 1 g 266 330 300 310 re f Q "
+                                  b"q 0 g 60 470 500 10 re f Q")
+            original.set_contents(ref)
+            model = page()
+            model.page_layout=[NS(class_name="figure",box=box(331,192,524,292))]
+            canvas=NS(box=box(266,160,566,470),xobj_id=0)
+            rule=NS(box=box(60,320,560,330),xobj_id=0)
+            model.pdf_curve=[canvas,rule]
+            split=((300,300),)
+            plan = background.build_plan(model,split,source_page=original)
+            self.assertEqual(plan.selected_curves,(canvas,))
+            self.assertEqual(plan.owner(canvas),1)
+            self.assertFalse(plan.for_owner(SPANNING).clip_regions)
+            self.assertEqual(canvas.box,box(266,160,566,470))
+            self.assertEqual(plan.for_owner(1).clip_regions,((331,192,524,292),))
+            # The same path painted without a clip cannot borrow the first
+            # call's scissor. Preserve it instead of guessing at provenance.
+            src.update_stream(ref,src.xref_stream(ref)+b" q 1 g 266 330 300 310 re f Q")
+            uncertain=background.build_plan(model,split,source_page=original)
+            self.assertEqual(uncertain.owner(canvas),SPANNING)
+
+    def test_a_cropped_full_canvas_curve_cannot_copy_a_chart_to_the_other_sheet(self):
+        p=page()
+        p.page_layout=[NS(class_name="figure",box=box(65,610,286,742))]
+        p.pdf_xobject=[NS(box=box(66,609,287,742),xobj_id=7,xref_id=112)]
+        canvas=NS(box=box(5,300,680,801),xobj_id=7)
+        outside=NS(box=box(390,679,520,692),xobj_id=0)
+        p.pdf_curve=[canvas,outside]
+        for convert in (None,lambda b:(b.x,800-b.y2,b.x2,800-b.y)):
+            plan=background.build_plan(p,((300,300),),convert)
+            self.assertEqual(plan.selected_curves,(canvas,))
+            self.assertEqual(plan.owner(canvas),0)
+            self.assertFalse(plan.for_owner(SPANNING).clip_regions)
+            self.assertLess(max(r[2] for r in plan.for_owner(0).clip_regions),288)
+            self.assertEqual(canvas.box,box(5,300,680,801))
+        canvas.xobj_id=0
+        plan=background.build_plan(p,((300,300),))
+        self.assertEqual(plan.owner(canvas),SPANNING)
+        self.assertIn(outside,plan.selected_curves)
+
+    def test_nested_graphic_text_is_clipped_by_the_parent_form(self):
+        frame = NS(box=box(10,20,125,113),xobj_id=4,xref_id=47)
+        child = NS(box=box(10,20,125,197),xobj_id=5,xref_id=54)
+        call = NS(form_type="form",xobj_id=4,render_order=2,box=child.box,
+                  pdf_form_subtype=NS(pdf_xobj_form=NS(xref_id=54)))
+        a=char("X",(45,74,58,83))
+        b=char("Y",(44,140,57,149))
+        a.xobj_id=b.xobj_id=5
+        p=NS(pdf_character=[a,b],pdf_form=[call],pdf_xobject=[frame,child],
+             page_layout=[NS(box=box(13,22,125,103),class_name="figure")])
+        self.assertEqual(background.discard_clipped_paint(p),(1,0))
+        self.assertEqual(p.pdf_character,[a])
+        p.pdf_character.append(b)
+        p.pdf_xobject.append(NS(box=child.box,xobj_id=6,xref_id=54))
+        self.assertEqual(background.discard_clipped_paint(p),(0,0))
+        self.assertEqual(p.pdf_character,[a,b])
+        p.pdf_xobject.pop()
+        # A figure may cover both BBoxes. The narrower parent still clips.
+        p.page_layout[0].box = box(4,10,140,210)
+        self.assertEqual(background.discard_clipped_paint(p),(1,0))
+        self.assertEqual(p.pdf_character,[a])
+
+    def test_off_form_graphics_cannot_block_a_neighboring_body_column(self):
+        p = page()
+        p.pdf_xobject = [NS(box=box(100,100,299,298),xobj_id=4), NS(box=box(0,0,600,800),xobj_id=6)]
+        offscreen = NS(box=box(380,110,530,115), xobj_id=4)
+        near = NS(box=box(300,110,330,111), xobj_id=4)
+        main = NS(box=box(380,110,530,115), xobj_id=6)
+        crossing = NS(box=box(280,188,310,200), xobj_id=4)
+        p.pdf_curve = [offscreen, near, main, crossing]
+        visible = NS(box=box(298,172,510,210), xobj_id=4, form_type="image")
+        hidden = NS(box=box(372,177,570,210), xobj_id=4, form_type="image")
+        resource = NS(box=box(372,177,570,210), xobj_id=4, form_type="form")
+        p.pdf_form = [visible, hidden, resource]
+        self.assertEqual(background.discard_clipped_paint(p), (0,2))
+        self.assertEqual(p.pdf_curve, [near,main,crossing])
+        self.assertEqual(p.pdf_form, [visible,resource])
+        self.assertEqual(background.discard_clipped_paint(p), (0,0))
+
+    def test_short_plot_labels_at_the_detector_edge_keep_their_last_glyph(self):
+        p = page()
+        p.page_layout = p.page_layout[:1]
+        tick = paragraph(char("4", (286, 131, 290, 140)), char("0", (290, 131, 294, 140)),
+                         char("%", (294, 131, 302, 140)))
+        tick.layout_label = "fallback_line"
+        tick.box = box(286, 129, 302, 139)
+        word = paragraph(char("x", (145, 293, 152, 300.3)))
+        word.box = box(145, 293, 152, 298)
+        word.layout_label = "fallback_line"
+        line = paragraph(char("1", (290, 92, 296, 101)))
+        line.box = box(290, 92, 296, 101)
+        line.layout_label = "fallback_line"
+        p.pdf_paragraph = [tick, word, line]
+        before = copy.deepcopy(p.page_layout)
+        plan = background.build_plan(p)
+        self.assertEqual(len(plan.selected_characters), 4)
+        self.assertGreaterEqual(plan.figure_boxes[0][2], 302)
+        self.assertGreaterEqual(plan.figure_boxes[0][3], 300.3)
+        self.assertEqual(p.page_layout, before)
+        background.remove_selected_objects(p, plan)
+        self.assertEqual((tick.unicode, word.unicode, line.unicode), ("", "", "1"))
+
+    def test_chart_cannot_expand_through_other_prose_or_a_caption(self):
+        for other in ("plain text", "figure_caption"):
+            p = page()
+            tick = paragraph(char("5", (296, 140, 303, 150)))
+            tick.box = box(288, 140, 303, 150)
+            tick.layout_label = "fallback_line"
+            body = paragraph(char("x", (301, 210, 305, 220)))
+            body.box = box(301, 210, 329, 220)
+            body.layout_label = other
+            p.pdf_paragraph = [tick, body]
+            plan = background.build_plan(p)
+            self.assertEqual(plan.figure_boxes[0], (100, 100, 300, 300))
+
+    def test_discard_only_clipped_content_of_a_recognized_figure_form(self):
+        visible = char("A", (40, 40, 65, 50))
+        edge = char("B", (5, 10, 16, 30))
+        ghost = char("C", (20, 115, 29, 129))
+        uncertain = char("D", (55, 180, 79, 190))
+        uncertain.visual_bbox = NS(box=box(50,88,72,99))
+        for c in (visible, edge, ghost, uncertain):
+            c.xobj_id = 4
+        free = char("Z", (20, 115, 29, 129))
+        free.xobj_id = 5
+        origin = [visible, edge, ghost, uncertain, free]
+        p = NS(pdf_character=origin.copy(), pdf_xobject=[
+            NS(box=box(12,18,93,100),xobj_id=4), NS(box=box(0,0,488,600),xobj_id=5)])
+        self.assertEqual(background.discard_clipped_paint(p),(0,0))
+        p.page_layout=[NS(class_name="table",box=box(10,20,92,102))]
+        self.assertEqual(background.discard_clipped_paint(p),(1,0))
+        self.assertEqual(p.pdf_character,[visible,edge,uncertain,free])
+        self.assertEqual(background.discard_clipped_paint(p),(0,0))
+
     def test_consumed_label_in_empty_formula_does_not_reach_writer_as_live_text(self):
         p = page()
         def label(curves):
@@ -224,6 +366,57 @@ class FigureBackgroundTests(unittest.TestCase):
         finally:
             source.close()
             output.close()
+
+    def test_small_axis_marked_as_caption_is_preserved_with_the_plot(self):
+        for text, size, expected in [("time (s)",6,True),("Fig. 3. Variation",6,False),
+                                     ("Table 1: Speed",6,False),("An actual caption",10,False)]:
+            p = page()
+            p.page_layout = p.page_layout[:1]
+            a = paragraph(char("axis", (130, 99.6, 188, 105.6)))
+            a.box = box(130,98.4,188,104.4)
+            a.layout_label = "figure_caption"
+            a.pdf_style = NS(font_size=size)
+            a.unicode = text
+            p.pdf_paragraph = [a]
+            result=background.build_plan(p)
+            self.assertEqual(bool(result.selected_characters),expected,text)
+
+    def test_math_font_overhang_does_not_delete_an_entire_row_of_visible_values(self):
+        bounds = (120,70,470,222)
+        number = dict(bbox=(202,212,218,218),text="1.8",size=6.4,origin=(202,216.5),
+                      ascender=.8,descender=-.2)
+        symbol = dict(number,bbox=(218,211,225,222.8),text="×",origin=(218,216.5))
+        digits = dict(number,bbox=(225,212,235,218),text="10",origin=(225,216.5))
+        self.assertTrue(background._inside_printed_line(bounds,[number,symbol,digits]))
+        self.assertFalse(background._inside_printed_line(bounds,[number,dict(symbol,origin=(218,225)),digits]))
+        self.assertFalse(background._inside_printed_line(bounds,[number,dict(symbol,bbox=(218,217,225,229)),digits]))
+        self.assertFalse(background._inside_printed_line(bounds,[number,dict(symbol,bbox=(117,210,160,222)),digits]))
+
+    def test_large_space_run_above_table_must_not_delete_header_text(self):
+        import pymupdf as pdf
+        with pdf.open() as src, pdf.open() as dst:
+            page_in = src.new_page(width=300, height=200)
+            page_in.insert_text((40, 42), "Table caption outside", fontsize=8)
+            page_in.insert_text((35, 65), " ", fontsize=18)
+            page_in.insert_text((40, 65), "Method", fontsize=8)
+            page_in.insert_text((113, 65), "Params", fontsize=8)
+            page_in.insert_text((160, 65), "Training time", fontsize=8)
+            page_in.insert_text((207, 65), " ", fontsize=18)
+            page_in.insert_text((40, 85), "Sample A", fontsize=8)
+            for y in (54, 71, 95):
+                page_in.draw_line((30,y),(220,y),width=.7)
+            bounds = (30.,53.,220.,96.)
+            model = page()
+            model.page_layout = [NS(class_name="table", box=box(*bounds))]
+            plan = background.build_plan(model)
+            out = dst.new_page(width=300, height=200)
+            background.prepend_background_form(out, src, 0, plan)
+            self.assertNotIn("caption outside",out.get_text())
+            for text in ("Method", "Params", "Training time", "Sample A"):
+                self.assertEqual(out.get_text().count(text),1,text)
+            for dpi in (96, 180):
+                pixels = lambda p: p.get_pixmap(clip=pdf.Rect(32,55,218,93), dpi=dpi).digest
+                self.assertEqual(pixels(page_in),pixels(out))
 
     def test_owner_uses_converted_boxes_and_keeps_text_only_chart(self):
         p = page()

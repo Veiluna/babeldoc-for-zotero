@@ -8,6 +8,8 @@ var ZoteroTranslateFilesConfig = (function () {
 
   var preferences = {
     useCodex: PREFERENCE_PREFIX + "useCodex",
+    codexParallel: PREFERENCE_PREFIX + "codexParallel",
+    useDirectML: PREFERENCE_PREFIX + "useDirectML",
     baseURL: PREFERENCE_PREFIX + "baseURL",
     apiKey: PREFERENCE_PREFIX + "apiKey",
     model: PREFERENCE_PREFIX + "model",
@@ -81,6 +83,8 @@ var ZoteroTranslateFilesConfig = (function () {
     var useCodex = readBoolean("useCodex", false);
     return {
       useCodex: useCodex,
+      codexParallel: useCodex && readBoolean("codexParallel", true),
+      useDirectML: readBoolean("useDirectML", false),
       baseURL: useCodex ? "" : read("baseURL"),
       apiKey: useCodex ? "" : read("apiKey"),
       model: useCodex ? "" : read("model"),

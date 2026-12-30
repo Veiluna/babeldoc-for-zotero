@@ -87,6 +87,89 @@ if os.environ.get("ZTF_FORMULA_SOURCE_WORKER") == "1":
             index, mapping = build_layout_index(page)
             return finder._group_characters_into_paragraphs(page, index, mapping)
 
+        def test_fallback_ends_and_different_height_title_fragments_keep_one_run(self):
+            def sample(values):
+                rows, source = [], []
+                for zone, label, word, x, y in values:
+                    pcs=[]
+                    for j,letter in enumerate(word):
+                        box=Box(x+5*j,y,x+5*j+5,y+10)
+                        c=PdfCharacter(char_unicode=letter,box=box,visual_bbox=VisualBbox(box),
+                                       pdf_style=PdfStyle(font_id="body",font_size=10),vertical=False,
+                                       render_order=len(source)+1,xobj_id=1)
+                        source.append(c)
+                        pcs.append(PdfParagraphComposition(pdf_character=c))
+                    rows.append(PdfParagraph(layout_label=label,layout_id=zone,
+                                             pdf_paragraph_composition=pcs))
+                return rows,source
+            def values(rows):
+                return ["".join(c.char_unicode for c in helper._composition_characters(
+                    p.pdf_paragraph_composition)) for p in rows]
+            from unittest.mock import Mock
+            title=(1,"title","Long title",42,85)
+            fragments=[(3,"plain text","Wearet",40,73),(1,"title","h",70,73),
+                       (3,"plain text","an",75,73),(1,"title","kf",85,73),
+                       (3,"plain text","u",95,73),(1,"title","l",100,73),(3,"plain text","to",108,73)]
+            rows,source=sample([title,*fragments])
+            helper._join_word_endings(Mock(),rows,source)
+            self.assertEqual(values(rows),["Long title","Wearethankfulto"])
+            self.assertEqual([id(c)for p in rows for c in helper._composition_characters(
+                             p.pdf_paragraph_composition)],list(map(id,source)))
+            rows,source=sample([(10,"fallback_line","Thevi",20,80),
+                                (3,"plain text","sualizationisspeciﬁ",45,80),
+                                (10,"fallback_line","c",140,80)])
+            helper._join_word_endings(Mock(),rows,source)
+            self.assertEqual(values(rows),["Thevisualizationisspeciﬁc"])
+            rows,source=sample([title,(1,"title","T",40,73),(3,"plain text","omakethepoint",45,73)])
+            rows[0].pdf_paragraph_composition.extend(rows.pop(1).pdf_paragraph_composition)
+            helper._join_word_endings(Mock(),rows,source)
+            self.assertEqual(values(rows),["Long title","Tomakethepoint"])
+            for changes in (dict(xobj_id=3),dict(vertical=True),dict(formula_layout_id=1),
+                            dict(pdf_style=PdfStyle(font_id="math",font_size=10))):
+                rows,source=sample(fragments[:3])
+                for key,value in changes.items():
+                    setattr(source[6],key,value)
+                helper._join_word_endings(Mock(),rows,source)
+                self.assertEqual(values(rows),["Wearet","h","an"])
+
+        def test_trailing_fallback_glyph_reunites_a_source_word_and_its_paragraph(self):
+            letters = "classification"
+            page, chars, _ = fixture(text=letters)
+            page.pdf_character = chars[:-2]
+            end = page.pdf_character[-1]
+            page.page_layout = [
+                PageLayout(id=1, class_name="plain text", box=Box(0, 15, end.box.x-.1, 31)),
+                PageLayout(id=2, class_name="fallback_line", box=Box(8, 18, end.box.x2+2, 31)),
+            ]
+            for j, value in enumerate("next"):
+                x = 10 + j * 4
+                page.pdf_character.append(PdfCharacter(char_unicode=value,
+                    pdf_style=PdfStyle(font_id="body", font_size=10),
+                    box=Box(x, 16, x+4, 26), visual_bbox=VisualBbox(Box(x, 16, x+4, 20)),
+                    xobj_id=1, vertical=False, render_order=len(page.pdf_character)))
+            expected = list(page.pdf_character)
+            paragraphs = self.group(page)
+            self.assertEqual(len(paragraphs), 1)
+            self.assertEqual(list(helper._composition_characters(paragraphs[0].pdf_paragraph_composition)), expected)
+
+        def test_separate_table_label_or_math_symbol_cannot_extend_prose(self):
+            for why in ("gap", "formula", "font", "xobject", "upper", "baseline"):
+                page, chars, _ = fixture(text="classification")
+                page.pdf_character = chars[:-2]
+                end = page.pdf_character[-1]
+                page.page_layout = [
+                    PageLayout(id=1, class_name="plain text", box=Box(0, 15, end.box.x-.1, 31)),
+                    PageLayout(id=2, class_name="fallback_line", box=Box(8, 15, end.box.x2+10, 32))]
+                if why=="gap":
+                    end.box.x+=4
+                    end.box.x2+=4
+                if why=="font": end.pdf_style.font_id="symbol"
+                if why=="xobject": end.xobj_id=2
+                if why=="upper": end.char_unicode="N"
+                if why=="formula": end.formula_layout_id=9
+                if why=="baseline": end.box.y+=3
+                self.assertEqual(len(self.group(page)),2,why)
+
         def test_complete_sentence_is_restored_once_and_display_formula_stays(self):
             page, source, formula = fixture()
             paragraphs = self.group(page)

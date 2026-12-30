@@ -1,6 +1,6 @@
 /* global Components */
 
-// 仅为带分栏元数据的 PDF 隔离划词并调度原生搜索与引用分析。
+// 分栏译本隔离划词。带分栏信息或已确认由插件生成的译本优先调度原生搜索。
 // init 配置依赖，attachToReader 等待阅读器就绪，shutdown 撤销全部监听和方法包装。
 var ZoteroTranslateFilesReaderSelection = (function () {
   var running = false;
@@ -53,10 +53,16 @@ var ZoteroTranslateFilesReaderSelection = (function () {
     for (var page of data.pages) {
       requireValue(page && Number.isInteger(page.src) && page.src >= 0 &&
         typeof page.part === "string" && Array.isArray(page.regions));
-      for (var region of page.regions) {
-        requireValue(region && ["en", "zh", "span", "hf"].includes(region.k) &&
-          validRect(region.r) && region.r[0] < region.r[2] && region.r[1] < region.r[3]);
-      }
+      page.regions = page.regions.filter(function (region) {
+        requireValue(region && ["en", "zh", "span", "hf"].includes(region.k) && validRect(region.r));
+        if (data.f32 === true) {
+          region.r = region.r.map(Math.fround);
+          requireValue(validRect(region.r));
+        }
+        // A zero-advance control has no selectable area. Older PDF exports
+        // can contain a few such marks amid thousands of correct rectangles.
+        return region.r[0] < region.r[2] && region.r[1] < region.r[3];
+      });
     }
     return data;
   }
@@ -339,6 +345,17 @@ var ZoteroTranslateFilesReaderSelection = (function () {
     return cloneInto(result, state.window);
   }
 
+  // Zotero evicts distant pages after following a link. A native click also
+  // creates a collapsed selection. Losing that old page must not detach the
+  // reader hooks, reset search, or apply the old column mask to a new page.
+  function releaseEvictedAnchor(state, mergedIndex) {
+    if (!state.start || state.start.pageIndex === mergedIndex ||
+        state.view._pdfPages[state.start.pageIndex]) return;
+    for (var page of Object.values(state.view._pdfPages)) restorePage(state, page);
+    state.start = state.head = state.startClass = state.nativeStep = null;
+    state.hasSelection = state.pendingHead = state.usedIsolation = false;
+  }
+
   function watchSelection(record, state) {
     var view = state.view;
     var descriptor = Object.getOwnPropertyDescriptor(view, "_selectionRanges");
@@ -371,6 +388,7 @@ var ZoteroTranslateFilesReaderSelection = (function () {
       value = ranges;
       if (!state.active || !record.active) return;
       try {
+        releaseEvictedAnchor(state);
         if (!state.pendingHead && state.hasSelection && state.start && state.head && ranges.length) {
           var nativeHead = ranges.find(function (range) { return range.head; });
           if (nativeHead) {
@@ -455,21 +473,46 @@ var ZoteroTranslateFilesReaderSelection = (function () {
     return false;
   }
 
-  // 只对明确写入 1a/1b… 且能与分栏元数据逐项对应的 PDF 复用原生页签。
-  // 普通文档、罗马数字、混合列数及读取失败仍使用阅读器的原生页码推断。
-  async function useSplitLabels(record, win, doc) {
+  // 仅对已确认的译件复用 PDF 页签。分栏必须逐项匹配布局，
+  // 单语必须是非默认的连续期刊页码。缺少页签时仍用原生算法推断。
+  async function useDeclaredLabels(record, win, doc) {
     if (typeof doc.getPageLabels !== "function" || typeof doc.getPageLabels2 !== "function" ||
-        !doc.numPages || doc.numPages !== record.layout.pages.length) return;
+        !doc.numPages || (record.layout && doc.numPages !== record.layout.pages.length)) return;
     try {
       var promise = doc.getPageLabels();
       var labels = await promise;
-      if (!record.active || !labels || labels.length !== doc.numPages ||
-          !record.layout.pages.every(function (page, i) {
-            return labels[i] === String(page.src + 1) + page.part;
-          })) return;
-      var getLabels = Components.utils.exportFunction(function () {
+      if (!record.active) return;
+      var cu = Components.utils;
+      var native = doc.getPageLabels2;
+      // Guessing labels can parse the first 25 pages on the same worker that
+      // is drawing page two. Offload the calculation, never fabricate labels.
+      var infer = !record.layout && !labels && win.Promise;
+      if (!infer && (!labels || labels.length !== doc.numPages)) return;
+      if (record.layout) {
+        var sequential = record.layout.pages.every(function (page, i) {
+          return labels[i] === String(page.src + 1) + page.part;
+        });
+        // An appendix can restart numbering. Use declared labels only if
+        // both layers agree on every pair, including the restart.
+        if (!sequential && !(labels.length % 2 === 0 && record.layout.pages.every(function (page, i) {
+          var base = String(labels[i]).slice(0, -1);
+          if (page.src !== Math.floor(i / 2) || page.part !== "ab"[i % 2] ||
+              !/^[1-9]\d{0,6}$/.test(base) || labels[i] !== base + page.part) return false;
+          if (i % 2) return labels[i - 1] === base + "a";
+          return i === 0 || base === "1" || Number(base) === Number(labels[i-2].slice(0, -1)) + 1;
+        }))) return;
+      } else if (!infer) {
+        var start = Number(labels[0]);
+        if (labels.length < 2 || !Number.isSafeInteger(start) || start < 2 ||
+            !labels.every(function (label, i) { return label === String(start + i); })) return;
+      }
+      var getLabels = cu.exportFunction(function (...args) {
         undo();
-        return promise;
+        if (!infer) return promise;
+        if (args.length) return native.apply(doc, args);
+        return new win.Promise(cu.exportFunction(function (resolve, reject) {
+          runAnalysis(record, win, doc, cu, native, resolve, reject, true);
+        }, win));
       }, win);
       var undo = replaceMethod(doc, "getPageLabels2", getLabels);
       record.undo.push(undo);
@@ -478,7 +521,7 @@ var ZoteroTranslateFilesReaderSelection = (function () {
 
   // 引用分析一旦开始，就会和前台翻页争用同一个 PDF.js worker。
   // 仅对较小的本地译本使用独立 worker；副本只读取已打开的字节，不传 URL。
-  async function processInBackground(record, win, doc, cu) {
+  async function processInBackground(record, win, doc, cu, labelsOnly) {
     var lib = win.pdfjsLib;
     var port = doc.loadingTask?._worker?.port;
     if (!lib || !win.Worker || !(port instanceof win.Worker) ||
@@ -505,11 +548,74 @@ var ZoteroTranslateFilesReaderSelection = (function () {
       if (!record.active || !(task._worker?.port instanceof win.Worker) ||
           task._worker.port === port || other.numPages !== doc.numPages ||
           other.fingerprints?.[0] !== doc.fingerprints[0]) return null;
+      if (labelsOnly) {
+        var labels = await other.getPageLabels2();
+        return labels?.length === doc.numPages && labels.every(v => typeof v === "string") ? labels : null;
+      }
       var data = await other.getProcessedData();
       return data?.pages ? data : null;
     } finally {
       await dispose();
     }
+  }
+
+  function runAnalysis(record, win, doc, cu, native, resolve, reject, labelsOnly) {
+    function fallback() {
+      // The outer tab unloads before the PDF frame. A cancelled worker must
+      // not start a second full-document parse in that interval.
+      if (record.closed || win.closed) return;
+      try { resolve(native.call(doc)); } catch (error) { reject(error); }
+    }
+    if (!record.active) { fallback(); return; }
+    processInBackground(record, win, doc, cu, labelsOnly).then(function (data) {
+      if (record.closed) return;
+      if (data) resolve(data);
+      else fallback();
+    }, fallback);
+  }
+
+  function isPageStart(view, dest) {
+    var box = dest.rects?.[0];
+    if (!box || dest.rects.length !== 1 || box[0] !== box[2] || box[1] !== box[3]) return false;
+    var viewer = view._iframeWindow.PDFViewerApplication?.pdfViewer;
+    var viewport = viewer?.getPageView?.(dest.pageIndex)?.viewport;
+    var point = viewport?.convertToViewportPoint?.(box[0], box[1]);
+    return !!point && Math.abs(point[1]) <= 1;
+  }
+
+  // Zotero 10 can cancel smooth scrolling to an adjacent page on pointer-up.
+  // Centering a page-top point also leaves the previous page selected.
+  // Only adapt clicks on the exact link, never search, history or annotations.
+  function handleInternalLinks(record, view, cu) {
+    var original = view.navigateToPosition;
+    if (typeof original !== "function" || typeof view._getSelectableOverlay !== "function") return;
+    try {
+      var wrapper = cu.exportFunction(function (position, options) {
+        var dest = position && cu.waiveXrays ? cu.waiveXrays(position) : position;
+        var opts = options && cu.waiveXrays ? cu.waiveXrays(options) : options;
+        try {
+          var down = view.pointerDownPosition;
+          if (record.active && down && dest && opts && !opts.behavior &&
+              Number.isInteger(down.pageIndex) && Number.isInteger(dest.pageIndex)) {
+            var link = view._getSelectableOverlay(down);
+            if (link && link.type === "internal-link" && link.destinationPosition === dest) {
+              var adjacent = Math.abs(down.pageIndex - dest.pageIndex) === 1;
+              var top = opts.block === "center" && isPageStart(view, dest);
+              if (adjacent || top) {
+                var adjusted = { ...opts };
+                if (adjacent) adjusted.behavior = "instant";
+                if (top) adjusted.block = "start";
+                opts = cloneInto(adjusted, record.window);
+              }
+            }
+          }
+        } catch (_) {
+          // Preserve the native call even when the overlay is already gone.
+        }
+        return original.call(view, dest, opts);
+      }, record.window);
+      record.undo.push(replaceMethod(view, "navigateToPosition", wrapper));
+    } catch (_) { diagnose(record, "native_navigation_fallback"); }
   }
 
   // Zotero 10 的 _handleDocumentInit 要等全文引用分析结束才把 PDF 交给搜索器。
@@ -548,22 +654,13 @@ var ZoteroTranslateFilesReaderSelection = (function () {
             if (remaining <= 0) { start(); return; }
             timer = win.setTimeout(start, Math.min(2500, remaining));
           }
-            function native() {
-              try { resolve(process.call(doc)); } catch (error) { reject(error); }
-            }
-            start = function () {
+          start = function () {
             if (!start) return;
             start = null;
             win.removeEventListener("scroll", schedule, true);
             if (timer != null) win.clearTimeout(timer);
             if (win.closed) return;
-              if (!record.active) { native(); return; }
-              processInBackground(record, win, doc, cu).then(function (data) {
-                if (data) resolve(data);
-                else if (!win.closed) native();
-              }, function () {
-                if (!win.closed) native();
-              });
+            runAnalysis(record, win, doc, cu, process, resolve, reject, false);
           };
           win.addEventListener("scroll", schedule, true);
           schedule();
@@ -574,6 +671,8 @@ var ZoteroTranslateFilesReaderSelection = (function () {
         undoProcess();
         if (start) start();
       });
+      handleInternalLinks(record, view, cu);
+      return true;
     } catch (_) {
       if (undoProcess) undoProcess();
       if (undoSet) undoSet();
@@ -845,6 +944,7 @@ var ZoteroTranslateFilesReaderSelection = (function () {
         // Zotero 会复用字符或用 {...char, isolated: true} 复制字符。
         // 先还原输入，再让原入口产生原生标记，最后重新保存并应用当前类别。
         restorePage(state, pageData);
+        releaseEvictedAnchor(state, Number(pageIndex));
       } catch (error) { fail(record, "page_data_unavailable"); }
       // 原方法自身的异常仍按 Zotero 原有路径传播，不吞掉、不重试。
       var result = merge.call(view, pageIndex, pageData);
@@ -915,6 +1015,7 @@ var ZoteroTranslateFilesReaderSelection = (function () {
         typeof window.removeEventListener === "function");
       if (!record.watching) {
         var onClose = function () {
+          record.closed = true;
           release(record);
           readers.delete(reader);
         };
@@ -948,18 +1049,34 @@ var ZoteroTranslateFilesReaderSelection = (function () {
         var custom = metadata && metadata.info && metadata.info.Custom;
         record.checked = true;
         if (!custom || !Object.prototype.hasOwnProperty.call(custom, "ZTFSplitLayout")) {
+          // Mono output has no split regions. Require both the generated PDF
+          // producer and the attachment marker; never install selection hooks.
+          if (/^BabelDOCv\d+\./.test(metadata?.info?.Producer || "") &&
+              typeof dependencies.isTranslated === "function" && dependencies.isTranslated(reader)) {
+            await useDeclaredLabels(record, pdfWindow, document);
+            if (primary.initializedPromise) await primary.initializedPromise;
+            if (!record.active || !running) return false;
+            if (app.pdfDocument === document && primary === unwrap(internal._primaryView) &&
+                prioritizeReading(record, primary, pdfWindow, document)) {
+              record.readingOnly = true;
+              return true;
+            }
+            release(record);
+            return false;
+          }
           diagnose(record, "layout_metadata_missing");
           release(record);
           return false;
         }
         record.layout = parseLayout(custom.ZTFSplitLayout);
-        await useSplitLabels(record, pdfWindow, document);
+        await useDeclaredLabels(record, pdfWindow, document);
         if (primary.initializedPromise) await primary.initializedPromise;
         if (!record.active || !running) return false;
         if (app.pdfDocument === document && primary === unwrap(internal._primaryView)) {
           prioritizeReading(record, primary, pdfWindow, document);
         }
       }
+      if (record.readingOnly) return record.active;
       if (!record.layout) return fail(record, "layout_unavailable");
       if (!record.createHooked) {
         // 分屏在打开之后才创建：保持同步返回值，只在其初始化完成后安装钩子。
@@ -987,6 +1104,7 @@ var ZoteroTranslateFilesReaderSelection = (function () {
   /**
    * 启用模块；必须先于 attachToReader 调用。重复调用不替换本轮依赖。
    * @param {Object} [options] 可选依赖对象；省略时仍可挂钩，但不输出诊断。
+   * @param {function(Object):boolean} [options.isTranslated] 仅为已标记的单语译本启用搜索加速。
    * @param {{debug?: function(string): void}} [options.Zotero] 可选宿主对象，
    *   仅在未提供 log 时调用其可选 debug(line) 方法。
    * @param {function(string): void} [options.log] 可选同步日志函数；log(line) 每次

@@ -13,10 +13,13 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
+import struct
 
 import pymupdf as fitz
 import ztf_timing as timing
+import ztf_pdf_text
 from ztf_split_types import Char, DocumentColumns, MARGIN, SPANNING
 from ztf_split_lines import build_lines
 from ztf_split_columns import detect_columns
@@ -41,12 +44,6 @@ class RegionPlacement:
     source_box: tuple
     output_box: tuple
     matrix: tuple
-
-
-@dataclass(frozen=True)
-class _Page:
-    source_index: int
-    columns: int
 
 
 class _YIndex:
@@ -276,6 +273,27 @@ class _GlyphFilter(fitz.mupdf.PdfSanitizeFilterOptions2):
         return int(not self.graphic(box))
 
 
+_EMPTY_STATES = re.compile(rb"(?<!\S)(?:q Q ){2,}")
+
+
+def _remove_empty_states(page):
+    """Trim redundant saves left by MuPDF after culling a dense drawing.
+
+    Only filtered copies are passed here. Never search in literal strings,
+    comments or inline image data. Retain every paint and clipping operation.
+    """
+    doc = page.parent
+    refs = set(page.get_contents())
+    refs.update(xref for xref, *_ in page.get_xobjects() if xref)
+    for xref in refs:
+        raw = doc.xref_stream(xref)
+        if not raw or raw.count(b"q Q ") < 128 or any(k in raw for k in (b"(", b")", b"%", b"BI")):
+            continue
+        reduced = _EMPTY_STATES.sub(b"", raw)
+        if reduced != raw:
+            doc.update_stream(xref, reduced)
+
+
 def _filter(page, selected=None, graphic=None, *, collect=False, objects=None):
     native = fitz.mupdf
     if objects is None and graphic is not None:
@@ -291,6 +309,8 @@ def _filter(page, selected=None, graphic=None, *, collect=False, objects=None):
                                          no_update=int(collect),sanitize=1,sopts=callback)
     native.pdf_filter_page_contents(native.pdf_document_from_fz_document(page.parent.this),
                                    native.pdf_page_from_fz_page(page.this),options)
+    if not collect and objects and len(objects[1]) >= 128:
+        _remove_empty_states(page)
     return tuple(callback.chars)
 
 
@@ -349,16 +369,15 @@ def _owners(number, entry, analysis, width, height):
 
 def body_starts(source, analysis, entries):
     """全文正文书写行的两栏起点；排除页边、跨栏、图表公式内文字。"""
-    _,lines,figures,margins,errors=analysis
+    chars, _, figures, _, errors = analysis
     starts=[Counter(),Counter()]
     for number,page in enumerate(source):
         if number in errors or entries.get(number,{}).get('columns')!=2:
             continue
-        mid=page.rect.width/2
         owners=_owners(number,entries[number],analysis,page.rect.width,page.rect.height)
         for owner in (0,1):
             # 同一基线连续书写可能从左栏一直写到右栏；先按逐字认栏分开。
-            for line in build_lines(number,[c for c in analysis[0][number] if owners[c.id]==owner]):
+            for line in build_lines(number,[c for c in chars[number] if owners[c.id]==owner]):
                 box=(line.x0,line.y0,line.x1,line.y1)
                 if (not line.text.strip() or any(
                     b[0]<=box[0] and b[1]<=box[1] and box[2]<=b[2] and box[3]<=b[3]
@@ -366,12 +385,6 @@ def body_starts(source, analysis, entries):
                     continue
                 starts[owner][line.x0]+=1
     return tuple(c.most_common(1)[0][0] if c else None for c in starts)
-
-
-def column_translation(source, analysis, entries):
-    left,right=body_starts(source,analysis,entries)
-    # 全跨栏/空页没有可移动正文；不以半页宽猜测缺失的起点。
-    return right-left if left is not None and right is not None else 0
 
 
 def column_origin_status(source, analysis, entries):
@@ -399,11 +412,55 @@ def _layer(source, number, selected, graphic, *, graphic_cache=None):
         raise
 
 
-def _content_boxes(page):
+def _clipped_paths(page, operations):
+    """Match completely hidden vector paths to their bboxlog entries.
+
+    A clipped copy of one column can still list the table rules of the
+    other column. They must not supply destinations on the wrong sheet.
+    """
+    hidden = set()
+    clips = []
+    if not any(kind in ("fill-path","stroke-path") for kind,*_ in operations):
+        return hidden
+    try:
+        paths = page.get_cdrawings(extended=True)
+    except (AttributeError, RuntimeError, ValueError):
+        return hidden
+    for path in paths:
+        level = path["level"]
+        while clips and clips[-1][0] >= level:
+            clips.pop()
+        if path["type"] == "clip":
+            clip = fitz.Rect(path["scissor"])
+            if not clip.is_infinite and _navigation_values(clip, 4):
+                clips.append((level, clip & clips[-1][1] if clips else clip))
+            continue
+        if not clips or path["type"] not in ("s","f","fs"):
+            continue
+        for offset, draw in enumerate(path["type"]):
+            seq = path["seqno"] + offset
+            kind = "fill-path" if draw == "f" else "stroke-path"
+            if 0 <= seq < len(operations) and operations[seq][0] == kind:
+                # bboxlog already includes stroke width. A crossing path
+                # may still be visible and retains its original geometry.
+                if not clips[-1][1].intersects(fitz.Rect(operations[seq][1])):
+                    hidden.add(seq)
+    return hidden
+
+
+def _layer_boxes(page):
+    """Both consumers use the same undisturbed source glyph sequence."""
+    glyphs = timing.call('ztf_split_compose._filter[_content_boxes]', _filter, page, collect=True)
+    return _content_boxes(page, glyphs), _text_boxes(page, glyphs)
+
+
+def _content_boxes(page, glyphs=None):
     # bboxlog 返回实际内容范围（包括 MediaBox 之外），不是裁剪后的提取文本。
     graphics, skipped = [], 0
-    for kind,box,*_ in timing.call('ztf_split_compose.get_bboxlog[_content_boxes]', page.get_bboxlog):
-        if kind in ('ignore-text', 'fill-text', 'stroke-text'):
+    operations = timing.call('ztf_split_compose.get_bboxlog[_content_boxes]', page.get_bboxlog)
+    hidden = _clipped_paths(page, operations)
+    for seq,(kind,box,*_) in enumerate(operations):
+        if seq in hidden or kind in ('ignore-text', 'fill-text', 'stroke-text'):
             continue
         if not all(math.isfinite(v) for v in box) or fitz.Rect(box).is_infinite:
             skipped += 1
@@ -413,19 +470,22 @@ def _content_boxes(page):
     if skipped:
         _log('split_compose_bounds_filtered','non_finite_bounds',
              source_index=page.number,count=skipped)
+    if glyphs is None:
+        glyphs = timing.call('ztf_split_compose._filter[_content_boxes]', _filter, page, collect=True)
     return graphics + [fitz.Rect(line.x0,line.y0,line.x1,line.y1)
-                       for line in build_lines(0, timing.call(
-                           'ztf_split_compose._filter[_content_boxes]', _filter, page, collect=True))]
+                       for line in build_lines(0, glyphs)]
 
 
-def _text_boxes(page):
+def _text_boxes(page, glyphs=None):
     """划词区域取真实文本行；未知字映射以实际绘制框补齐，不借用图形外框。"""
     boxes=[fitz.Rect(line['bbox']) for block in timing.call('ztf_split_compose.get_text[_text_boxes]',
             page.get_text, 'dict', flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES,
             clip=fitz.INFINITE_RECT())['blocks']
             for line in block.get('lines',()) if any(span['text'].strip() for span in line['spans'])]
     index=_BoxIndex(boxes)
-    for char in timing.call('ztf_split_compose._filter[_text_boxes]', _filter, page, collect=True):
+    if glyphs is None:
+        glyphs = timing.call('ztf_split_compose._filter[_text_boxes]', _filter, page, collect=True)
+    for char in glyphs:
         box=fitz.Rect(char.x0,char.y0,char.x1,char.y1)
         if char.text.strip() and not index.contains(box):
             boxes.append(box)
@@ -433,14 +493,14 @@ def _text_boxes(page):
     return boxes
 
 
-def _selection(regions, page, kind, document, dx=0, elements=(), *, cache=None):
+def _selection(regions, page, kind, document, dx=0, elements=(), *, cache=None, text_boxes=None):
     # span 的矩形同时是 readerSelection 的元素身份，沿用 IL 段落/图表身份，
     # 不能把同一多行元素按字体 span 分裂；未知文字仍由真实文本框补齐。
     boxes=cache.get(kind) if cache is not None else None
     if boxes is None:
         boxes=[fitz.Rect(box) for box in elements]
         index=_BoxIndex(boxes)
-        for box in _text_boxes(document[0]):
+        for box in (_text_boxes(document[0]) if text_boxes is None else text_boxes):
             if not index.contains(box):
                 boxes.append(box)
                 index.add(box)
@@ -490,20 +550,29 @@ def _compose_columns(source, mono, entry, variants, output, placements, analysis
     paragraphs=dict(entry.get('paragraph_column',()))
     span_elements=[p.get('output_box') or p['box'] for p in page_layout.get('paragraphs',())
                    if paragraphs.get(p.get('index'))==SPANNING]
-    spanning_objects=[p['box'] for p in page_layout.get('layouts',())
+    spanning_objects=[(p['box'], p.get('output_box') or p['box']) for p in page_layout.get('layouts',())
                       if p.get('class') in {'figure','table','formula','isolate_formula'}
                       and p['box'][0]<width/2<p['box'][2]]
-    span_elements.extend(spanning_objects)
+    span_elements.extend(printed for _, printed in spanning_objects)
+    # Figure links often point at the caption below the image. The English
+    # caption was replaced by a shared translated caption, so retain its
+    # original top for navigation without duplicating any source links.
+    spanning_objects.extend(
+        (p['box'], p.get('output_box') or p['box'])
+        for p in page_layout.get('paragraphs',())
+        if paragraphs.get(p.get('index'))==SPANNING
+        and p.get('label') in {"caption","figure_caption","table_caption","table_title"}
+    )
     with ExitStack() as stack:
         # 各变体单独复制，可调整 MediaBox 露出页底内容；不修改 T4 文件。
         zh={}
         for column in (0,1,SPANNING):
             doc=stack.enter_context(fitz.open())
             doc.insert_pdf(variants,from_page=indices[column],to_page=indices[column],links=False,annots=False,widgets=False)
-            boxes=_content_boxes(doc[0])
+            boxes,text_boxes=_layer_boxes(doc[0])
             bottom=max([height]+[b.y1 for b in boxes])
             _extend(doc[0],bottom)
-            zh[column]=(doc,boxes,bottom)
+            zh[column]=(doc,boxes,bottom,text_boxes)
         margins={i for i,owner in (owners or {}).items() if owner==MARGIN}
         # 三份 insert_pdf 副本的解析发生在筛选/figure guard 裁剪前。
         graphic_cache={};selection_cache={}
@@ -528,22 +597,24 @@ def _compose_columns(source, mono, entry, variants, output, placements, analysis
             _selection(regions,page,'hf',hf,cache=selection_cache)
             for box in hf_boxes: _record(placements,number,page.number,part,'hf',box)
             _embed_full(page,zh[SPANNING][0],0,kind='span')
-            _selection(regions,page,'span',zh[SPANNING][0],elements=span_elements,cache=selection_cache)
+            _selection(regions,page,'span',zh[SPANNING][0],elements=span_elements,
+                       cache=selection_cache,text_boxes=zh[SPANNING][3])
             for box in zh[SPANNING][1]: _record(placements,number,page.number,part,'span',box)
             if column == 0:
                 # 跨栏图表只画一次内容并在 A、B 页共享。图像左上角通常没有字。
                 # 单独登记跳转目标，不能据此把原文链接加到已替换的题注上。
-                for box in spanning_objects:
+                for box, printed in spanning_objects:
                     placements.append(RegionPlacement(number,page.number,part,'shared',
-                        'object',tuple(box),tuple(box),(1,0,0,1,0,0)))
+                        'object',tuple(box),tuple(printed),(1,0,0,1,printed[0]-box[0],printed[1]-box[1])))
             dx=-column*column_shift
             _embed_full(page,en,0,dx,kind='en')
-            _selection(regions,page,'en',en,dx,cache=({'en':[fitz.Rect(b) for b in cached['selections']]}
-                       if cached else None))
-            for box in (cached['boxes'] if cached else _content_boxes(en[0])): _record(placements,number,page.number,part,'en',box,dx)
+            en_boxes,en_text = ((cached['boxes'],[fitz.Rect(b) for b in cached['selections']])
+                                if cached else _layer_boxes(en[0]))
+            _selection(regions,page,'en',en,dx,text_boxes=en_text)
+            for box in en_boxes: _record(placements,number,page.number,part,'en',box,dx)
             dx=(1-column)*column_shift
             _embed_full(page,zh[column][0],0,dx,kind='zh')
-            _selection(regions,page,'zh',zh[column][0],dx)
+            _selection(regions,page,'zh',zh[column][0],dx,text_boxes=zh[column][3])
             for box in zh[column][1]: _record(placements,number,page.number,part,'zh',box,dx)
 
 
@@ -567,21 +638,71 @@ def _whole_pages(source, mono, number, output, placements, regions, *, expand=Tr
             tuple(original.rect*original.derotation_matrix),tuple(page.rect),tuple(matrix)))
 
 
+def _merge_selection_runs(regions):
+    """Coalesce only exact horizontal unions inside one language and page.
+
+    Reader selection uses the two language layers for hit testing, while
+    span rectangles identify individual objects. Keep those identities intact.
+    """
+    result = []
+    bands = {}
+    for kind, rect in regions:
+        if kind not in {"en", "zh"}:
+            result.append((kind, rect))
+            continue
+        x0, y0, x1, y1 = rect
+        bands.setdefault((kind, y0, y1), []).append((x0, x1))
+    for (kind, y0, y1), runs in bands.items():
+        runs.sort()
+        left, right = runs[0]
+        for start, end in runs[1:]:
+            if start > right:
+                result.append((kind, [left, y0, right, y1]))
+                left, right = start, end
+            else:
+                right = max(right, end)
+        result.append((kind, [left, y0, right, y1]))
+    return result
+
+
+def _selection_coordinate(value):
+    """Use a shorter decimal only if it restores the exact MuPDF float."""
+    if value.is_integer():
+        return int(value)
+    for digits in (3, 4, 5, 6, 7):
+        short = round(value, digits)
+        if struct.unpack("f", struct.pack("f", short))[0] == value:
+            return short
+    return value
+
+
 def _write_layout(output, reports, regions):
     pages=[]
+    by_page = [[] for _ in output]
+    for number, kind, box in regions:
+        by_page[number].append((kind, box))
     for page in output:
         # 即便全部为空白，调用方仍提供页身份；不伪造可划词区域。
         report=reports[page.number//2]
+        to_pdf = ~page.transformation_matrix
+        # Zero-advance control glyphs have no selectable surface. Retaining
+        # even one empty region would invalidate the reader's entire map.
+        entries = _merge_selection_runs(
+            (kind, list(rect)) for kind, box in by_page[page.number]
+            if not (rect := fitz.Rect(box)*to_pdf).is_empty and not rect.is_infinite)
         pages.append({'src':report['source_page'],'part':'ab'[page.number%2],
             'width':page.rect.width,'height':page.rect.height,
             **({'fallback':True} if report['safety_net'] else {}),
             **({'reason':report['reason']} if report['reason'] != 'composed' else {}),
-            'regions':[{'k':kind,'r':list(fitz.Rect(box)*~page.transformation_matrix)}
-                       for number,kind,box in regions if number==page.number]})
+            'regions':[{'k':kind,'r':[_selection_coordinate(v) for v in box]} for kind,box in entries]})
     output.set_metadata({'producer':'BabelDOC for Zotero'})
     _,ref=output.xref_get_key(-1,'Info')
-    output.xref_set_key(int(ref.split()[0]),'ZTFSplitLayout',
-        fitz.get_pdf_str(json.dumps({'v':1,'pages':pages},separators=(',',':'))))
+    # The Info dictionary stays uncompressed. A separate PDF string can
+    # share a compressed object stream while PDF.js still exposes v1 JSON.
+    metadata = output.get_new_xref()
+    output.update_object(metadata, fitz.get_pdf_str(
+        json.dumps({'v':1,'f32':True,'pages':pages},separators=(',',':'))))
+    output.xref_set_key(int(ref.split()[0]),'ZTFSplitLayout',f"{metadata} 0 R")
 def _navigation_values(value, size):
     """第三方坐标先检查有限性，再交给 Point / Rect 做运算。"""
     try:
@@ -612,6 +733,7 @@ def _navigation_target(index, source_index, point, side):
         return None, None, "target_page_missing"
     valid = _navigation_values(point, 2)
     header = valid and any(p.source_box[1] <= point[1] <= p.source_box[3]
+                           and p.source_box[0] - 3 <= point[0] <= p.source_box[2] + 3
                            for p in index.get(("source", source_index), []) if p.k == "hf")
     if valid:
         point = fitz.Point(point)
@@ -624,9 +746,10 @@ def _navigation_target(index, source_index, point, side):
                 return hit.out, point * fitz.Matrix(hit.matrix), ""
             # 导航坐标常落在图表上方或题注行起点。只认本页实际共享的图框。
             for obj in shared:
-                x0, y0, x1, y1 = obj.source_box
+                x0, y0, x1, y1 = obj.source_box if side == "en" else obj.output_box
                 if x0 - 4 <= point.x <= x1 and y0 - 30 <= point.y <= y1:
-                    return obj.out, point * fitz.Matrix(obj.matrix), ""
+                    target = point * fitz.Matrix(obj.matrix) if side == "en" else point
+                    return obj.out, target, ""
         if not body:
             return shared[0].out, fitz.Point(shared[0].output_box[:2]), "target_unmapped"
 
@@ -643,7 +766,15 @@ def _navigation_target(index, source_index, point, side):
             and abs(p.source_box[0] - point.x) <= 3
             and 0 <= p.source_box[1] - point.y <= 8
         ]
-        chosen = min(starts or candidates or body, key=lambda p: (distance(p), p.out))
+        # A hanging indent can put the bookmark in the gutter. The tail of
+        # the left column may be closer, but is on the wrong printed line.
+        indented = [] if header or starts else [
+            p for p in candidates if p.k == side and 3 < p.source_box[0] - point.x <= 16
+            and 0 <= p.source_box[1] - point.y <= 5
+            and 4 <= p.source_box[3]-p.source_box[1] <= 18
+            and p.source_box[2]-p.source_box[0] >= 35
+        ]
+        chosen = min(starts or indented or candidates or body, key=lambda p: (distance(p), p.out))
         # 文献条目和章节标题的 PDF 书签常预留半行空白及悬挂缩进。
         # 保留这点空白，远离正文的目标仍回退，不让邻栏抢走落点。
         x0, y0, x1, y1 = chosen.source_box
@@ -672,7 +803,7 @@ def _navigation_zoom(zoom):
     return 0, "invalid_zoom"
 
 
-def _navigation_destination(document, link, index, side):
+def _navigation_destination(document, link, index, side, *, anchor_page=None):
     """返回目标、位置回退原因、缩放回退原因；两种回退分别计数。"""
     kind = link.get("kind")
     if kind == fitz.LINK_URI:
@@ -688,9 +819,51 @@ def _navigation_destination(document, link, index, side):
         point = (x, y)
     if type(page) is not int or not 0 <= page < len(document):
         return None, "target_page_missing", ""
+    if name and not _navigation_values(point, 2):
+        from ztf_links import horizontal_destination
+        if horizontal_destination(document, name, page, x, y):
+            # /FitH only specifies a top. Retain its height on the first
+            # sheet for this source page without inventing a source column.
+            own = [p for p in index.get(("source" if side == "en" else "mono",page), ())
+                   if p.k == side]
+            if own:
+                first = min(own, key=lambda p: (p.out,p.output_box[0]))
+                target = fitz.Point(first.source_box[0], y) * fitz.Matrix(first.matrix)
+                zoom, zoom_reason = _navigation_zoom(link.get("zoom", 0))
+                return {"kind": fitz.LINK_GOTO, "page":first.out, "to":target,
+                        "zoom":zoom}, "", zoom_reason
     if _navigation_values(point, 2):
         point = fitz.Point(point) * document[page].derotation_matrix
+        # LaTeX page.N and a verified mono page start deliberately target
+        # whitespace. Map to the first sheet on the requested language side.
+        label = re.fullmatch(r"page\.(\d+)", name) if isinstance(name, str) else None
+        if ((label and label[1] == (document[page].get_label() or str(page + 1))
+             and 0 <= point.y < document[page].rect.height * .08)
+                or (not name and kind == fitz.LINK_GOTO and point.y == 0)):
+            side_items = [v for v in index.get(("source" if side == "en" else "mono", page), ())
+                          if v.k == side]
+            if side_items:
+                first = min(side_items, key=lambda p: (p.out, p.output_box[0]))
+                zoom, zoom_reason = _navigation_zoom(link.get("zoom", 0))
+                return {"kind": fitz.LINK_GOTO, "page": first.out,
+                        "to": fitz.Point(max(0, first.output_box[0]), 0), "zoom": zoom}, "", zoom_reason
     target_page, target_point, reason = _navigation_target(index, page, point, side)
+    if side=="en" and reason=="target_unmapped" and isinstance(name,str):
+        numbered = re.fullmatch(r"(section|figure|table)\.(?:caption\.)?(\d{1,3})",name)
+        if numbered and _navigation_values(point,2):
+            from ztf_links import _centered_link_text, _numbered_heading
+            token = numbered[2] if numbered[1] == "section" else ""
+            if anchor_page is not None and _navigation_values(link.get("from"),4):
+                rect = fitz.Rect(link["from"]) * anchor_page.derotation_matrix
+                hit = _centered_link_text(anchor_page,rect)
+                if hit and re.fullmatch(r"[IVXLCDM]+|\d{1,3}", hit[0]):
+                    token = hit[0]
+            heading = _numbered_heading(document[page],document[page],
+                                        {"nameddest":name,"point":point},token)
+            if heading:
+                mapped=_navigation_target(index,page,heading,side)
+                if not mapped[2]:
+                    target_page,target_point,reason=mapped
     if target_page is None:
         return None, reason, ""
     zoom, zoom_reason = _navigation_zoom(link.get("zoom", 0))
@@ -711,7 +884,7 @@ def _insert_navigation_link(output, page_index, link):
     output.xref_set_key(added[0], "A/URI", fitz.get_pdf_str(link["uri"]))
 
 
-def _anchor_pieces(box, items):
+def _anchor_pieces(box, items, selection=None):
     """按实际落页与变换去除邻行擦边，保留跨列分片和重复显示的共享层。"""
     if box.is_empty or box.is_infinite:
         return []
@@ -729,16 +902,32 @@ def _anchor_pieces(box, items):
             hits[key] = (area, placement, clipped)
     # 仅一个狭窄的可见交集时也要保留。多变换时排除边缘偶然相交。
     threshold = max((v[0] for v in hits.values()), default=0) * 0.15
-    return [(placement, clipped) for area, placement, clipped in hits.values()
-            if area >= threshold]
+    pieces = [(placement, clipped) for area, placement, clipped in hits.values()
+              if area >= threshold]
+    if selection and len(pieces)>1:
+        # A clipped chart path may have a bbox extending far beyond the chart.
+        # Resolve competing layers using the visible selection map. Preserve
+        # repeated headers, genuine shared text, and image-only hotspots.
+        def key_for(p):
+            return (p.k,p.out) if p.k in {"zh","en"} else (p.k,None)
+        witnessed = set()
+        for p, clipped in pieces:
+            center = ((clipped.tl + clipped.br) / 2) * fitz.Matrix(p.matrix)
+            if any(center in rect for rect in selection.get((p.out, p.k), ())):
+                witnessed.add(key_for(p))
+        if witnessed:
+            pieces = [(p, rect) for p, rect in pieces if key_for(p) in witnessed]
+    return pieces
 
 
-def _rebuild_split_links(source, mono, output, index, *, log=None):
+def _rebuild_split_links(source, mono, output, index, *, log=None, selection=None):
     """返回输入链接数、写入注释数、完全未写入的输入链接数、页顶回退数。
 
     输入数包含 source、mono 两份；跨栏原文/mono 页眉没有可见区域，
     也计未写入并记录。单个链接可裁成多个注释，hf 可复制到 A、B。
     """
+    from ztf_links import obscuring_citations
+
     def report(event, reason, fields):
         # 仅记所在页、语言侧和注释序号，不复制 URI、跳转名称或页面文字。
         _log(event, reason, **fields)
@@ -750,18 +939,32 @@ def _rebuild_split_links(source, mono, output, index, *, log=None):
     for document, side, input_name in ((source, "en", "source"), (mono, "zh", "mono")):
         for source_index in range(len(document)):
             page = document[source_index]
-            for number, link in enumerate(page.get_links()):
+            links = page.get_links()
+            hidden = obscuring_citations(links,page.rect.width) if side=="en" else set()
+            if hidden:
+                report("split_navigation_source_warning","obscuring_citations",
+                       {"source_index":source_index,"count":len(hidden)})
+            for number, link in enumerate(links):
+                if number in hidden:
+                    continue
                 stats["links_source"] += 1
                 fields = {"source_index": source_index, "side": side, "link_index": number}
                 reason = "anchor_unmapped"
                 pieces = []
                 if _navigation_values(link.get("from"), 4):
                     box = fitz.Rect(link["from"]) * page.derotation_matrix
-                    pieces = _anchor_pieces(box, index.get((input_name, source_index), []))
+                    pieces = _anchor_pieces(box, index.get((input_name, source_index), []), selection)
                 else:
                     reason = "invalid_link_box"
                 if pieces:
-                    destination, reason, zoom_reason = _navigation_destination(document, link, index, side)
+                    pieces = [(p, (rect * fitz.Matrix(p.matrix)) & output[p.out].rect)
+                              for p,rect in pieces]
+                    pieces = [(p,rect) for p,rect in pieces if not rect.is_empty]
+                    if not pieces:
+                        reason = "anchor_outside_page"
+                if pieces:
+                    destination, reason, zoom_reason = _navigation_destination(
+                        document, link, index, side, anchor_page=page)
                     if destination is not None:
                         if zoom_reason:
                             stats["links_zoom_fallback"] += 1
@@ -769,8 +972,7 @@ def _rebuild_split_links(source, mono, output, index, *, log=None):
                         if reason:
                             stats["links_fallback"] += 1
                             report("split_navigation_fallback", reason, fields)
-                        for placement, clipped in pieces:
-                            rectangle = clipped * fitz.Matrix(placement.matrix)
+                        for placement, rectangle in pieces:
                             _insert_navigation_link(output, placement.out, {**destination, "from": rectangle})
                             stats["links_written"] += 1
                         continue
@@ -924,9 +1126,8 @@ def _source_page_label(source, rules, number):
     return prefix + suffix
 
 
-def _write_split_labels(source, output, plans, placements):
+def _write_split_labels(source, output, placements):
     """逐页写固定标签；单项失败写空规则，避免继承相邻页的标签。"""
-    columns = {plan.source_index: plan.columns for plan in plans}
     pages = {p.out: p for p in placements}
     nums = []
     stats = {"labels": 0, "labels_unresolved": 0, "labels_read_fallback": 0}
@@ -950,8 +1151,8 @@ def _write_split_labels(source, output, plans, placements):
             _log("split_navigation_fallback", "label_read_failed",
                  source_index=placement.src, output_index=number, error_type=read_error)
         try:
-            if columns[placement.src] == 2:
-                label += placement.part
+            # Whole-page fallback still produces a real A/B pair.
+            label += placement.part
             # 1.28.2 set_page_labels 不转义 /P；直接写数字树的独立规则对象。
             # 标签已展开为完整文本，与此前一样不设 /S，/St 默认 1。
             encoded = _pdf_label_string(label)
@@ -975,12 +1176,15 @@ def _write_split_labels(source, output, plans, placements):
     return stats
 
 
-def _rebuild_split_navigation(source, mono, output, plans, placements, *, log=None):
+def _rebuild_split_navigation(source, mono, output, placements, regions=(), *, log=None):
     """保存前独立重建导航，不改变合成区域；异常由公开入口统一脱敏。"""
     index = _navigation_index(placements)
-    stats = _rebuild_split_links(source, mono, output, index, log=log)
+    selection = {}
+    for page, kind, rect in regions:
+        selection.setdefault((page, kind), []).append(fitz.Rect(rect))
+    stats = _rebuild_split_links(source, mono, output, index, log=log, selection=selection)
     stats.update(_rebuild_split_toc(source, output, index))
-    stats.update(_write_split_labels(source, output, plans, placements))
+    stats.update(_write_split_labels(source, output, placements))
     return stats
 
 
@@ -1018,7 +1222,7 @@ def compose_split_document(source_pdf, mono_pdf, layout, output_pdf, *, log=None
                     log({'event':'split_compose_single_column','reason':'column_origin_missing',
                          'count':len(source)})
             layout_pages={p['index']:p for p in layout.get('pages',())}
-            placements=[];reports=[];plans=[];regions=[]
+            placements=[];reports=[];regions=[]
             for number in range(len(source)):
                 page_started = timing.page_started()
                 entry=entries.get(number,{})
@@ -1058,7 +1262,6 @@ def compose_split_document(source_pdf, mono_pdf, layout, output_pdf, *, log=None
                     'grown':[h>source[number].rect.height for h in heights],
                     'safety_net':safety,'reason':reason}
                 reports.append(report)
-                plans.append(_Page(number,0 if safety else handled_columns))
                 if log and not column_origin_missing:
                     log({'event':'split_compose_page','page':number,'reason':reason})
                 timing.page_finished(page_started, number, len(placements)-count,
@@ -1066,14 +1269,17 @@ def compose_split_document(source_pdf, mono_pdf, layout, output_pdf, *, log=None
             _write_layout(output,reports,regions)
             if log:
                 log({'event':'split_compose_navigation'})
-            navigation=_rebuild_split_navigation(source,mono,output,plans,placements,log=log)
+            navigation=_rebuild_split_navigation(source,mono,output,placements,regions,log=log)
+            repaired = ztf_pdf_text.repair_document(output)
+            if repaired and log:
+                log({'event':'split_math_text', 'mappings':repaired})
             handle=tempfile.NamedTemporaryFile(prefix='.ztf-split-',suffix='.pdf',
                 dir=os.path.dirname(os.path.abspath(output_pdf)),delete=False)
             temporary=handle.name;handle.close()
             if log:
                 log({'event':'split_compose_save'})
             timing.call('ztf_split_compose.save[compose_split_document]',
-                        output.save, temporary,garbage=4,deflate=True)
+                        output.save, temporary,garbage=4,deflate=True,use_objstms=1)
             os.replace(temporary,output_pdf);temporary=None
             return {'input_pages':len(source),'output_pages':len(output),'regions':len(placements),
                     'fallback_pages':sum(r['safety_net'] for r in reports),

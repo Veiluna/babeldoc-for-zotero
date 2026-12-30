@@ -24,6 +24,7 @@ import unittest
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).parent))
+from runner_deployment import deploy_runner
 from mock_openai_server import (
     MockOpenAIHandler,
     MockOpenAIServer,
@@ -33,7 +34,6 @@ from mock_openai_server import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = ROOT / "addon/content/python/ztf_babeldoc_runner.py"
 ARTIFACTS = ROOT / "build/style-repair"
 STYLE_OPEN_RE = re.compile(r"<style id='(?P<id>[^']+)'>")
 STYLE_TAG_RE = re.compile(r"</?style\b[^>]*>", re.I)
@@ -221,12 +221,7 @@ class StyleRepairIntegrationTest(unittest.TestCase):
         ARTIFACTS.mkdir(parents=True, exist_ok=True)
         cls.source = ARTIFACTS / "source.pdf"
         write_fixture(cls.source)
-        deployed = ARTIFACTS / "deployed"
-        deployed.mkdir(exist_ok=True)
-        shutil.copytree(
-            RUNNER.parent, deployed, dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
+        cls.deployed_runner = deploy_runner(cls, ARTIFACTS)
 
     def run_job(self, *, citation_repair_broken: bool = False, formula_repair_broken: bool = False):
         server = MockOpenAIServer(("127.0.0.1", 0), StyleRepairHandler)
@@ -264,10 +259,9 @@ class StyleRepairIntegrationTest(unittest.TestCase):
                 "PYTHONIOENCODING": "utf-8",
             }
         )
-        deployed_runner = ARTIFACTS / "deployed" / RUNNER.name
         command = [
             sys.executable,
-            str(deployed_runner),
+            str(self.deployed_runner),
             "--files", str(self.source),
             "--output", str(destination / "output"),
             "--working-dir", str(destination / "work"),

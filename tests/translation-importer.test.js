@@ -83,6 +83,9 @@ function makeImportedAttachment(options, id, dateAdded = "2022-01-01 00:00:00") 
     getTags() {
       return tags;
     },
+    hasTag(name) {
+      return tags.some(t => t.tag === name);
+    },
     getCollections() {
       return options.collections || [];
     },
@@ -543,6 +546,48 @@ function makeLinkedReplacement(options, id, dateAdded) {
     "bilingual attachments are recognized as generated and never re-enqueued",
   );
 
+  // File organizers may convert an imported PDF to a linked attachment when
+  // they receive the initial add notification. They must see its marker.
+  const originalForMove = makeOriginal({parentItemID:85, id:851});
+  const queues = [];
+  let added, linked, optionsForMove;
+  context.Zotero.Notifier = {
+    Queue: class { constructor(){queues.push(this);} },
+    async commit(queue) {
+      assert.equal(queue,queues[0]);
+      assert.equal(added.saved,true);
+      assert.equal(added.getTags().length,1);
+      assert.equal(optionsForMove.saveOptions.notifierQueue,queue);
+      assert.ok(context.ZoteroTranslateFilesAttachments.isTranslatedAttachment(added));
+      removeItem(added);
+      linked = makeImportedAttachment(optionsForMove,854);
+      linked.addTag(tagName,1);
+      putItem(linked);
+    },
+  };
+  context.Zotero.Attachments.importFromFile = async function (options) {
+    optionsForMove = options;
+    added = putItem(makeImportedAttachment(options,853));
+    const save = added.saveTx;
+    added.saveTx = async function (opts) {
+      assert.equal(opts.notifierQueue,queues[0]);
+      return save.call(this);
+    };
+    return added;
+  };
+  const moved = await importer.importResult(originalForMove,"C:\\Temp\\new.pdf");
+  assert.equal(queues.length,1);
+  assert.equal(moved,linked);
+  assert.equal(moved.getTags().length,1,"do not repeat an inherited tag");
+  context.Zotero.Notifier.commit = async function () {
+    removeItem(added);
+    linked=putItem(makeImportedAttachment(optionsForMove,855));
+  };
+  queues.length=0;
+  const initiallyUntagged=await importer.importResult(originalForMove,"C:\\Temp\\newer.pdf");
+  assert.equal(initiallyUntagged.id,855);
+  assert.ok(initiallyUntagged.hasTag(tagName));
+  assert.equal(moved.getTags().length,1,"an older same-title attachment must not be retagged");
   context.Zotero.Attachments.importFromFile = async function (options) {
     this.calls.push(options);
     throw unrelatedImportError;

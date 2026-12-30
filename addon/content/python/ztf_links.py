@@ -37,8 +37,6 @@ KIND_NAMED = 4
 KIND_GOTOR = 5
 _KIND_NAMES = {0: "none", 1: "goto", 2: "uri", 3: "launch", 4: "named", 5: "gotor"}
 
-_URI_PREFIX_RE = re.compile(r"^(?:https?|ftp|file|mailto):", re.I)
-_DOI_RE = re.compile(r"\b10\.\d{4,9}/\S+")
 _BRACKET_RE = re.compile(r"\[\s*(\d{1,4})\s*\]")
 _PAREN_RE = re.compile(r"\(\s*(\d{1,4}[a-zA-Z]?)\s*\)")
 _LABELLED_NUMBER_RE = re.compile(
@@ -50,12 +48,13 @@ _NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,4}(?:\([a-zA-Z0-9]+\))?[a-zA-Z]?)(?![\
 _COMPOUND_NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){1,3})(?![\w.])")
 # 引用簇（[4, 7, 18] / (4, 7, 18)），用于按同段顺序配对数字引用。
 _CITATION_GROUP_RE = re.compile(r"[\[［(（]\s*\d{1,4}(?:\s*[,;，；]\s*\d{1,4})+\s*[\]］)）]")
+_SQUARE_CITATION_RE = re.compile(r"[\[［]\s*\d{1,4}(?:\s*[,;，；]\s*\d{1,4})*\s*[\]］]")
 _ROMAN_RE = re.compile(r"(?<![\w.])([IVXLCDM]{1,7})(?![\w])")
 _ORCID_RE = re.compile(r"^https?://orcid\.org/", re.I)
 _MEANINGFUL_TEXT_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F]")
 _SENTENCE_PUNCTUATION = ".,;:)]}、，。；：）】》"
 _AUTHOR_YEAR_RE = re.compile(
-    r"\b([A-Z][A-Za-zÀ-ž'’-]+)(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-zÀ-ž'’-]+)"
+    r"\b([A-Z][A-Za-zÀ-ž'’-]+)(?:\s+(?:et\s+al\.?|(?:and|&)\s+[A-Z][A-Za-zÀ-ž'’-]+)"
     r"\s*,?\s*\(?|\s*[,（(]\s*)((?:19|20)\d{2}[a-z]?)\b")
 
 
@@ -372,6 +371,77 @@ def _line_context(page: Any, rect: pymupdf.Rect) -> str:
         return ""
 
 
+def _centered_link_text(page, rect):
+    """Read only glyphs whose centres lie in a single printed line of the link."""
+    raw = _page_extract(page, "get_text", "rawdict", _page_text_rect(page))
+    hit = None
+    for block in raw.get("blocks", ()):
+        for line in block.get("lines", ()):
+            if not rect.intersects(line["bbox"]):
+                continue
+            chars = [c for span in line["spans"] for c in span["chars"]]
+            inside = [i for i, ch in enumerate(chars)
+                      for x, y, x2, y2 in (ch["bbox"],)
+                      if rect.x0 <= (x+x2)/2 <= rect.x1 and rect.y0 <= (y+y2)/2 <= rect.y1]
+            if not inside:
+                continue
+            under = "".join(c["c"] for c in chars[inside[0]:inside[-1]+1]).strip(" \t,.()[];:")
+            if not under:
+                continue
+            if hit is not None:
+                return None
+            line_text = "".join(c["c"] for c in chars)
+            preceding = "".join(c["c"] for c in chars[:inside[0]])
+            label = re.search(r"\b(Fig(?:ure)?|Tab(?:le)?|Sec(?:tion)?|Appendix|Proposition)s?\.?"
+                              r"\s*(?:[A-Z\d.]+(?:,\s*|\s+and\s+))*$", preceding, re.I)
+            kind = ""
+            if label:
+                kind = {"fig": "figure", "tab": "table", "sec": "section",
+                        "app": "section", "pro": "proposition"}[label[1][:3].lower()]
+            cluster = None
+            if under.isdigit():
+                cursor = len(preceding)
+                stop = cursor + sum(len(c["c"]) for c in chars[inside[0]:inside[-1]+1])
+                for group in _SQUARE_CITATION_RE.finditer(line_text):
+                    if not (cursor < group.end() and group.start() < stop):
+                        continue
+                    digits = list(re.finditer(r"\d+", group[0]))
+                    selected = [i for i, d in enumerate(digits) if d[0] == under
+                                and cursor <= group.start()+d.start() and group.start()+d.end() <= stop]
+                    if len(selected) == 1:
+                        cluster = {"numbers": [int(d[0]) for d in digits],
+                                   "index": selected[0], "text": group[0], "square": True}
+                    break
+            hit = _normalized_text(under), _normalized_text(line_text), kind, cluster
+    return hit
+
+
+def horizontal_destination(doc, name, page, x, y):
+    """Return true only for a real /FitH top on the independently resolved page."""
+    if (type(page) is not int or page < 0 or _finite(x) or not _finite(y)
+            or not isinstance(name, str)):
+        return False
+    try:
+        target = doc[page]
+        if target.rotation or not 0 <= y <= target.rect.height:
+            return False
+        mu = pymupdf.mupdf
+        entry = mu.pdf_lookup_dest(mu.pdf_document_from_fz_document(doc.this), mu.pdf_new_text_string(name))
+        if mu.pdf_is_dict(entry):
+            entry = mu.pdf_dict_gets(entry, "D")
+        if (not mu.pdf_is_array(entry) or mu.pdf_array_len(entry) != 3
+                or mu.pdf_to_num(mu.pdf_array_get(entry, 0)) != target.xref
+                or mu.pdf_to_name(mu.pdf_array_get(entry, 1)) != "FitH"):
+            return False
+        top = mu.pdf_array_get(entry, 2)
+        if not mu.pdf_is_number(top):
+            return False
+        point = pymupdf.Point(0, mu.pdf_to_real(top)) * target.transformation_matrix
+        return abs(point.y-y) < .1
+    except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 def _resolve_destination(doc: Any, link: dict[str, Any]) -> dict[str, Any]:
     """Resolve a source destination without trusting named-dest coordinates."""
     kind = int(link.get("kind", KIND_NONE))
@@ -400,6 +470,9 @@ def _resolve_destination(doc: Any, link: dict[str, Any]) -> dict[str, Any]:
         if isinstance(pno, int) and pno >= 0 and _finite(x) and _finite(y):
             return {"type": "goto", "page": pno, "point": [float(x), float(y)],
                     "nameddest": str(nameddest)}
+        if horizontal_destination(doc, nameddest, pno, x, y):
+            return {"type": "goto", "page": pno, "point": [0.0, float(y)],
+                    "nameddest": nameddest, "fit_width": True}
         return {"type": "invalid", "reason": "named_destination_unresolved",
                 "nameddest": str(nameddest)}
 
@@ -541,7 +614,7 @@ def _token_pattern(token: str) -> re.Pattern[str]:
     if _is_citation_number(token) and not token.startswith(("[", "(")):
         # A leading dot is part of a longer number ("3.1"); matching its tail
         # would let a citation for "1" steal the "1" of "3.1".
-        return re.compile(r"(?<![0-9A-Za-z.])" + body + r"(?![0-9A-Za-z])")
+        return re.compile(r"(?<![0-9A-Za-z._])" + body + r"(?![0-9A-Za-z_])")
     return re.compile(body, re.I)
 
 
@@ -582,7 +655,8 @@ def _find_cluster_rect(page: Any, region: pymupdf.Rect,
         return None
     text = "".join(value for value, _ in chars)
     found = None
-    for match in _CITATION_GROUP_RE.finditer(text):
+    pattern = _SQUARE_CITATION_RE if cluster.get("square") else _CITATION_GROUP_RE
+    for match in pattern.finditer(text):
         group_numbers = [int(value) for value in re.findall(r"\d{1,4}", match.group(0))]
         if group_numbers != numbers:
             continue
@@ -604,6 +678,13 @@ def _find_cluster_rect(page: Any, region: pymupdf.Rect,
                 return None
             found = rect
     return found
+
+
+def _latin_letters(value):
+    # PDF producers may put the accent before its letter or use a
+    # standalone diaeresis / cedilla. Keep each glyph's original box.
+    return (c for c in unicodedata.normalize("NFKD", value)
+            if not "\u02b0" <= c <= "\u036f")
 
 
 def _anchor_match_candidates(page: Any, anchor: dict[str, Any],
@@ -633,16 +714,22 @@ def _anchor_match_candidates(page: Any, anchor: dict[str, Any],
             matches.append({"rect": rect, "start": match.start(), "end": match.end("label")})
         return _reading_order(matches)
     matches = _match_rects(chars, _token_pattern(token))
+    if not matches and anchor.get("type") == "text" and "&" in token:
+        names = ["".join("".join(_latin_letters(name)).split()) for name in token.split("&")]
+        if len(names) == 2 and all(re.fullmatch(r"[A-Za-z]{3,}", name) for name in names):
+            first, last = (_token_pattern(name).pattern for name in names)
+            pair = re.compile(r"(?<![A-Za-z])" + first + r"\s*(?:&|和|与|and)\s*"
+                              + last + r"(?![A-Za-z])", re.I)
+            plain = [(c, box) for value, box in chars for c in _latin_letters(value)]
+            hits = _match_rects(plain, pair, limit=2)
+            return hits if len(hits) == 1 else []
     if (not matches and anchor.get("type") == "text" and len(token) >= 5
             and re.fullmatch(r"[A-Za-zÀ-ž\u02b0-\u036f]+", token)
             and re.search(r"[\u02b0-\u036f]", token)):
         # 某些 PDF 独立绘制人名上的重音。只接受唯一的完整拉丁词，保留字符原框。
-        def fold(value):
-            return (c for c in unicodedata.normalize("NFD", value)
-                    if not "\u02b0" <= c <= "\u036f")
-        word = "".join(fold(token))
+        word = "".join(_latin_letters(token))
         if len(word) >= 5:
-            plain = [(c, box) for value, box in chars for c in fold(value)]
+            plain = [(c, box) for value, box in chars for c in _latin_letters(value)]
             pattern = re.compile(r"(?<![A-Za-z])" + _token_pattern(word).pattern + r"(?![A-Za-z])", re.I)
             hits = _match_rects(plain, pattern, limit=2)
             if len(hits) == 1:
@@ -751,6 +838,7 @@ def _anchor_guide_score(text: str, start: int) -> int:
 def _guided_candidate_rect(
     page: Any, anchor: dict[str, Any], region: pymupdf.Rect,
     candidates: list[dict[str, Any]],
+    ordinal=None, group_size=None,
 ) -> pymupdf.Rect | None:
     """Return the uniquely guided number candidate; never guess between ties."""
     if anchor.get("type") != "number" or len(candidates) < 2:
@@ -759,6 +847,22 @@ def _guided_candidate_rect(
     if not chars:
         return None
     text = "".join(value for value, _ in chars)
+    printed = anchor.get("printed_label") or (anchor.get("label") if ordinal is not None else None)
+    if printed:
+        guide = {"figure": r"Fig(?:ure)?s?\.?|图", "table": r"Tab(?:le)?s?\.?|表",
+                 "section": r"Sec(?:tion)?s?\.?|Appendix|附录|第|节",
+                 "proposition": r"Proposition|命题"}.get(printed)
+        if guide:
+            pattern = re.compile(r"(?:" + guide + r")\s*(?:\d+(?:\s*[,、和及与]\s*|\s+and\s+))?$", re.I)
+            labelled = [item for item in candidates
+                        if pattern.search(text[max(0, item["start"]-30):item["start"]])]
+            if ordinal is not None and len(labelled)==group_size and 0<=ordinal<len(labelled):
+                return labelled[ordinal]["rect"]
+            if len(labelled) == 1 and anchor.get("printed_label"):
+                return labelled[0]["rect"]
+            # The generic guide treats figure/table/section numbers as
+            # interchangeable. A known label must never be outvoted by it.
+            return None
     scored = [
         (_anchor_guide_score(text, candidate["start"]), candidate)
         for candidate in candidates
@@ -780,7 +884,7 @@ def _find_anchor_rect(page: Any, anchor: dict[str, Any], region: pymupdf.Rect,
         return None, "anchor_not_found_region"
     if ordinal is not None and group_size is not None and len(candidates) == group_size:
         return candidates[ordinal]["rect"], ""
-    guided = _guided_candidate_rect(page, anchor, region, candidates)
+    guided = _guided_candidate_rect(page, anchor, region, candidates, ordinal, group_size)
     if guided is not None:
         return guided, ""
     if expected is not None:
@@ -795,6 +899,38 @@ def _find_anchor_rect(page: Any, anchor: dict[str, Any], region: pymupdf.Rect,
     if len(candidates) == 1:
         return candidates[0]["rect"], ""
     return None, "anchor_ambiguous"
+
+
+def _same_uri_ink(source, output, rect):
+    """Confirm an unchanged, visible URI fragment at its actual coordinates."""
+    if (source.rotation or output.rotation or source.rect != output.rect
+            or rect.is_empty or not source.rect.contains(rect)
+            or rect.get_area() > .1*source.rect.get_area()):
+        return False
+    try:
+        text = _normalized_text(_page_extract(source, "get_textbox", rect))
+        if (not _MEANINGFUL_TEXT_RE.search(text)
+                or text != _normalized_text(_page_extract(output, "get_textbox", rect))):
+            return False
+        # A repeated label can be reassigned after translation. The entire
+        # line, including the text outside this fragment, must be unique.
+        focused = _centered_link_text(source, rect)
+        if not focused:
+            return False
+        for page in (source, output):
+            lines = _page_extract(page, "get_text", "dict", _page_text_rect(page))["blocks"]
+            found = [line for block in lines for line in block.get("lines", ())
+                     if _normalized_text("".join(s["text"] for s in line["spans"])) == focused[1]]
+            if len(found) != 1 or not rect.intersects(found[0]["bbox"]):
+                return False
+
+        def ink(page):
+            return page.get_pixmap(clip=rect, matrix=pymupdf.Matrix(2,2),
+                                   colorspace=pymupdf.csGRAY, annots=False).samples
+        before = ink(source)
+        return bool(before and max(before)-min(before)>50 and before == ink(output))
+    except (RuntimeError, ValueError):
+        return False
 
 
 def _graphics_region_preserved(page: Any, rect: pymupdf.Rect) -> bool:
@@ -855,6 +991,11 @@ def _target_anchor_text(source_doc: Any, destination: dict[str, Any]) -> dict[st
         for line in block.get("lines", []):
             rect = _as_rect(line["bbox"])
             text = _normalized_text("".join(span.get("text", "") for span in line.get("spans", [])))
+            # A Type 1 delimiter without a Unicode mapping can appear as a
+            # standalone control character. It is not a stable text anchor,
+            # especially after the translated PDF repairs its ToUnicode map.
+            if not any(c.isprintable() and c != "\ufffd" for c in text):
+                continue
             if text and rect.y1 >= y - 8 and rect.y0 <= y + 24 and x - 8 <= rect.x0 <= x + 220:
                 lines.append((abs(rect.y0 - y), abs(rect.x0 - x), text, rect))
     if not lines:
@@ -941,13 +1082,21 @@ def _reference_candidates(page: Any, identity: tuple[str, str]) -> list[pymupdf.
         rect = pymupdf.Rect(chars[match.start()][1])
         for _, box in chars[match.start() + 1:match.end()]:
             rect |= box
-        if not any(0 <= rect.x0 - line.x0 < 80 and
-                   line.y0 <= (rect.y0 + rect.y1) / 2 <= line.y1 for line in starts):
+        start = next((line for line in starts if 0 <= rect.x0 - line.x0 < 80 and
+                      line.y0 <= (rect.y0 + rect.y1) / 2 <= line.y1), None)
+        if start is None:
             continue
         tail = text[match.end():match.end() + 180]
         # 作者后的参考文献作者表可以跨行，但不能跨列或跨到下一条文献。
         first_year = re.search(r"\b(?:19|20)\d{2}[a-z]?\b", tail, re.I)
-        if first_year is None or first_year.group(0).casefold() != year.casefold():
+        if first_year is None:
+            # A long author list can place the date beyond the text window.
+            # Stay within the hanging indent and stop at the next entry.
+            extra = _hanging_reference_tail(page, start, initial_year=True)
+            if extra and re.search(r"\b" + re.escape(year) + r"\b", extra[-1][1], re.I):
+                result.append(rect)
+            continue
+        if first_year.group(0).casefold() != year.casefold():
             continue
         year_box = chars[match.end() + first_year.start()][1]
         if (abs(year_box.y0 - rect.y0) <= 60 and
@@ -983,13 +1132,19 @@ def _caption_point(page, destination, token, paragraphs):
     return [min(point[0], output.x0), min(point[1], output.y0)]
 
 
-def _publisher_caption(source, output, destination, token):
+def _publisher_caption(source, output, destination, token, printed_label=""):
     """Publisher IDs such as fig8320 denote a caption, not its printed number."""
     name = re.fullmatch(r"(fig(?:ure)?|tab(?:le)?)[.:-]?\d+", destination.get("nameddest") or "", re.I)
     point = destination.get("point")
-    if not name or not _valid_point(point) or not re.fullmatch(r"\d{1,4}", token):
+    if not _valid_point(point) or not re.fullmatch(r"\d{1,4}", token):
         return None
-    label = r"(?:Fig(?:ure)?\.?|图)" if name[1].lower().startswith("fig") else r"(?:Tab(?:le)?\.?|表)"
+    if name:
+        figure = name[1].lower().startswith("fig")
+    elif (destination.get("nameddest") or "").startswith("PAX@") and printed_label in ("figure", "table"):
+        figure = printed_label == "figure"
+    else:
+        return None
+    label = r"(?:Fig(?:ure)?\.?|图)" if figure else r"(?:Tab(?:le)?\.?|表)"
     prefix = re.compile(r"^\s*" + label + r"\s*" + token + r"(?!\d)", re.I)
 
     def nearby(page, y, original):
@@ -1018,12 +1173,285 @@ def _publisher_caption(source, output, destination, token):
     return None
 
 
+def _publisher_heading(source, output, destination, token, label):
+    """Verify opaque cross-references using the exact section or proposition number."""
+    point = destination.get("point")
+    if not (destination.get("nameddest") or "").startswith("PAX@") or not _valid_point(point):
+        return None
+    if label == "section" and re.fullmatch(r"(?:[A-Z]|\d{1,3})(?:\.\d{1,3}){0,3}", token):
+        prefix = re.compile(r"^" + re.escape(token) + r"(?=\s|$|[\u3400-\u9fff])")
+    elif label == "proposition" and re.fullmatch(r"\d{1,3}", token):
+        prefix = re.compile(r"^(?:Proposition|命题)\s*" + token + r"(?!\d|\.\d)(?:[.:：。\s]|$)")
+    else:
+        return None
+    return _heading_pair(source, output, point, prefix, 24, 12)
+
+
+def _numbered_heading(source, output, destination, token):
+    """Match a centered Roman heading or a nested section below a float."""
+    # LaTeX's caption counter is shared by figures and tables. The printed
+    # numeral beside the anchor, not the internal counter, identifies this one.
+    caption = re.fullmatch(r"(table|figure)\.caption\.\d+", destination.get("nameddest") or "", re.I)
+    if (caption and _valid_point(destination.get("point"))
+            and re.fullmatch(r"(?:[IVXLCDM]+|\d{1,3})",token or "")):
+        kind = r"(?:Tab(?:le)?\.?|表)" if caption[1].lower()=="table" else r"(?:Fig(?:ure)?\.?|图)"
+        prefix = re.compile(r"^"+kind+r"\s*"+token+r"(?![a-z0-9])",re.I)
+        return _heading_pair(source, output, destination["point"],prefix,None,24)
+    name = re.fullmatch(r"(figure|table|(?:sub){0,2}section)\.(\d{1,3}(?:\.\d{1,3}){0,2})",
+                        destination.get("nameddest") or "", re.I)
+    point = destination.get("point")
+    if not name or not _valid_point(point) or not token:
+        return None
+    kind, num = name[1].lower(), name[2]
+    nested = kind.startswith("sub")
+    if kind=="section" and num.isdigit() and token==num:
+        # The named destination can be at the left text margin even for a
+        # centered heading. Require the same number with title text on both
+        # pages, not an isolated digit, decimal, or subsection.
+        prefix = re.compile(r"^"+re.escape(num)+r"(?:[.。](?!\d)|\s)\s*[^\W\d_]")
+        return _heading_pair(source, output, point, prefix, None, 18)
+    if nested:
+        if token != num or num.count(".") != kind.count("sub"):
+            return None
+        prefix = re.compile(r"^" + re.escape(token) + r"(?!\d|\.\d)(?:\s|$|[.:、\u3400-\u9fff])")
+    else:
+        if not num.isdigit() or not 0 < int(num) < 100:
+            return None
+        tens, ones = divmod(int(num), 10)
+        roman = (("","X","XX","XXX","XL","L","LX","LXX","LXXX","XC")[tens] +
+                 ("","I","II","III","IV","V","VI","VII","VIII","IX")[ones])
+        if token != roman:
+            return None
+        if kind == "section":
+            prefix = re.compile(r"^" + token + r"\.\s*\S")
+        else:
+            label = r"(?:Fig(?:ure)?\.?|图)" if kind == "figure" else r"(?:Tab(?:le)?\.?|表)"
+            prefix = re.compile(r"^" + label + r"\s*" + token + r"(?![a-z0-9])", re.I)
+
+    return _heading_pair(source, output, point, prefix, 24 if nested else None, 112 if nested else 18)
+
+
+def _heading_pair(source, output, point, prefix, horizontal_limit, vertical_limit):
+    def near(page, original=None):
+        entries = []
+        for block in _page_extract(page, "get_text", "dict", _page_text_rect(page)).get("blocks", ()):
+            for line in block.get("lines", ()):
+                box = pymupdf.Rect(line["bbox"])
+                if not point[0] - 12 <= box.x0 <= point[0] + (horizontal_limit or page.rect.width * .5):
+                    continue
+                if original is None:
+                    if not -18 <= box.y0 - point[1] <= vertical_limit:
+                        continue
+                elif abs(box.y0 - original.y0) > 26 or box.x0 > original.x1 + 16 or box.x1 < original.x0 - 16:
+                    continue
+                text = _normalized_text("".join(s["text"] for s in line["spans"]))
+                if prefix.match(text):
+                    entries.append(box)
+        return entries[0] if len(entries) == 1 else None
+
+    original = near(source)
+    if original is not None:
+        translated = near(output, original)
+        if translated is not None:
+            return [translated.x0, max(0.0, translated.y0 - 3)]
+    return None
+
+
+def _equation_label(source, output, destination, token):
+    """AMS destination counters can differ from the printed equation label."""
+    plain = token.strip().strip("()（）")
+    point = destination.get("point")
+    name = destination.get("nameddest") or ""
+    if not _valid_point(point) or not re.fullmatch(r"\d{1,3}(?:\.\d+)?[a-z]?", plain):
+        return None
+    ams = re.fullmatch(r"AMS\.\d+", name)
+    if not ams and not re.fullmatch(r"equation\.(?:\d+\.)*"+re.escape(plain),name):
+        return None
+    def tags(page):
+        words = _page_extract(page,"get_text","words",_page_text_rect(page))
+        labels = [pymupdf.Rect(w[:4]) for w in words if _normalized_text(w[4]) == "("+plain+")"]
+        if ams:
+            return [r for r in labels if _distance(pymupdf.Point(point),r) <= 15]
+        # In LaTeX the destination may identify the beginning of the
+        # equation while its printed tag is flush with the right margin.
+        return [r for r in labels if _distance(pymupdf.Point(point),r)<=15 or (
+                point[0]<r.x0<point[0]+.6*page.rect.width and -5<=r.y0-point[1]<=17 and any(
+                    "=" in w[4] and point[0]-4<=w[0]<min(r.x0,point[0]+90) and abs(w[1]-r.y0)<4
+                    for w in words))]
+    a, b = tags(source), tags(output)
+    if len(a)==len(b)==1 and max(abs(x-y) for x,y in zip(a[0],b[0])) < 1:
+        return list(point)
+    return None
+
+
+def _subtable_point(source, output, destination, token):
+    name=re.fullmatch(r"subtable\.(\d+)\.(\d+)",destination.get("nameddest") or "")
+    point=destination.get("point")
+    if not name or not _valid_point(point) or not 1<=int(name[2])<=26:
+        return None
+    label=f"({chr(96+int(name[2]))})"
+    if _normalized_text(token).replace(" ","")!=name[1]+label:
+        return None
+    title=re.compile(r"^(?:Table|表)\s*"+re.escape(name[1])+r"(?!\d)(?:\s|[.:。：])",re.I)
+    def pair(page):
+        panels, captions = [], []
+        for block in _page_extract(page,"get_text","dict",_page_text_rect(page))["blocks"]:
+            for line in block.get("lines",()):
+                box=pymupdf.Rect(line["bbox"])
+                if not point[1]-5<=box.y0<=point[1]+page.rect.height*.35:
+                    continue
+                text=_normalized_text("".join(s["text"]for s in line["spans"]))
+                if text.startswith(label) and point[0]-4<=box.x0<=point[0]+.43*page.rect.width:
+                    panels.append(box)
+                if title.match(text):
+                    captions.append(box)
+        if len(panels)==len(captions)==1 and panels[0].y0<captions[0].y0:
+            return panels[0],captions[0]
+    a,b=pair(source),pair(output)
+    if (a and b and abs(a[0].x0-b[0].x0)<10 and abs(a[0].y0-b[0].y0)<10
+            and abs(a[1].y0-b[1].y0)<20):
+        return list(point)
+    return None
+
+
+def _publisher_figure(source, output, destination, token):
+    """Verify a numbered graphic in both layouts before retaining its top."""
+    name = re.fullmatch(r"(?:temp:)?intralink-f(\d+)", destination.get("nameddest") or "", re.I)
+    point = destination.get("point")
+    if not name or token.strip()!=name[1] or not _valid_point(point):
+        return None
+    prefix = re.compile(r"^\s*(?:Fig(?:ure)?\.?|图)\s*"+name[1]+r"(?:\s*[.:。]|$)",re.I)
+    def captions(page):
+        return [pymupdf.Rect(line["bbox"]) for block in
+                _page_extract(page,"get_text","dict",_page_text_rect(page)).get("blocks",())
+                for line in block.get("lines",())
+                if point[0]-10 <= line["bbox"][0] < point[0]+.44*page.rect.width
+                and line["bbox"][1] >= point[1]-12
+                and prefix.match(_normalized_text("".join(s["text"] for s in line["spans"])))]
+    old,new=captions(source),captions(output)
+    if len(old)==len(new)==1 and abs(old[0].y0-new[0].y0)<28 and old[0].y0-point[1]>24:
+        return list(point)
+    return None
+
+
+def _split_bibliography_line(source,output,rect,identity):
+    """A justified reference line can consist of several independent text spans."""
+    clip = rect + (-1,-2,min(220,source.rect.width*.4),2)
+    def read(page):
+        return [w[:5] for w in _page_extract(page,"get_text","words",clip) if abs(w[1]-rect.y0)<2.5]
+    before = read(source)
+    line = " ".join(w[4] for w in before)
+    if not re.search(r"\b"+re.escape(identity[0])+r"\b.{0,28}\b"+re.escape(identity[1])+r"\b",line,re.I):
+        return False
+    after = read(output)
+    return len(before)==len(after) and all(
+        a[4]==b[4] and max(abs(x-y) for x,y in zip(a[:4],b[:4]))<1 for a,b in zip(before,after))
+
+
+def _hanging_reference_tail(page, first, *, initial_year=False):
+    """Read only the indented continuation, stopping at a new entry or column."""
+    lines = []
+    for block in _page_extract(page, "get_text", "dict", _page_text_rect(page)).get("blocks", ()):
+        for line in block.get("lines", ()):
+            box = pymupdf.Rect(line["bbox"])
+            if (first.y0 + first.height * .5 < box.y0 <= first.y0 + 160
+                    and first.x0 - 3 <= box.x0 <= first.x0 + 26):
+                text = _normalized_text("".join(s["text"] for s in line["spans"]))
+                if text:
+                    lines.append((box, text))
+    tail = []
+    previous = first
+    for box, text in sorted(lines, key=lambda q: q[0].y0):
+        if box.x0 <= first.x0 + 2 or box.y0 - previous.y0 > first.height * 1.95:
+            break
+        tail.append((box, text))
+        if ((initial_year and re.search(r"\b(?:19|20)\d{2}[a-z]?\b", text, re.I))
+                or re.search(r"(?<![\w/])(?:19|20)\d{2}[a-z]?\)?\.?$", text, re.I)):
+            return tail
+        previous = box
+    return []
+
+
+def _reference_unchanged(source, output, destination, identity=None):
+    """Verify a named reference against the actual first line at the original coordinates.
+
+    Citation rectangles often point into a hanging indent. Author-year styles
+    with given names before surnames need not contain the usual "Smith,".
+    Never infer a target from the name of a PDF destination alone.
+    """
+    name = str(destination.get("nameddest") or "")
+    point = destination.get("point")
+    numbered = re.fullmatch(r"(?:temp:)?intralink-c(\d{1,4})",name,re.I)
+    publisher = name.startswith("PAX@") and identity is not None
+    if not (name.lower().startswith("cite.") or numbered or publisher) or not _valid_point(point):
+        return False
+    cache = getattr(output.parent, "_ztf_link_cache", None)
+    memo = cache.pages.setdefault(output.number,{}) if cache is not None else {}
+    key = ("reference_in_place", source.number, name, tuple(point), identity)
+    if key in memo:
+        return memo[key]
+    memo[key] = False
+    anchor = _target_anchor_text(source.parent, destination)
+    if not anchor:
+        return False
+    rect = _as_rect(anchor["source_bbox"])
+    dx,dy = rect.x0-point[0],rect.y0-point[1]
+    text = anchor["text"]
+    if not (-6 <= dx <= 44 and -5 <= dy <= 12):
+        return False
+    # Short organization references can have an entire first line such as
+    # "IEEE. 2023.". They still require a matching year and an unchanged line.
+    short = len(text) < 14 and not (publisher and re.fullmatch(
+        re.escape(identity[0]) + r"\.?\s+" + re.escape(identity[1]) + r"\.?", text, re.I))
+    if short and (not identity or text.casefold() != identity[0].casefold() + ","):
+        if (identity and len(text) >= 3 and re.fullmatch(r"[A-Za-zÀ-ž'’-]+",text)
+                and _split_bibliography_line(source,output,rect,identity)):
+            memo[key] = True
+        return memo[key]
+    # An explicit author-year key can disambiguate a row with several
+    # citations. Other keys require both fields on the visible line.
+    named = re.match(r"cite\.([A-Za-z]{2,})[^\d]{0,52}((?:19|20)\d{2})",name,re.I)
+    first = re.split(r",|\band\b|\b(?:19|20)\d{2}", text, maxsplit=1, flags=re.I)[0]
+    author_year = re.search(r"\b(?:19|20)\d{2}[a-z]?\b", text, re.I)
+    if numbered:
+        if not re.match(r"^\[\s*" + numbered[1] + r"\s*\]", text):
+            return False
+    elif not short and named and re.search(r"\b"+re.escape(named[1])+r"\b",first,re.I):
+        if author_year and not author_year[0].startswith(named[2]):
+            return False
+    elif not (identity and author_year and author_year[0].casefold()==identity[1].casefold()
+              and re.search(r"\b"+re.escape(identity[0])+r"\b",text[:author_year.start()],re.I)):
+        if not identity or author_year:
+            return False
+        if publisher:
+            if not re.search(r"\b"+re.escape(identity[0])+r"\b", first, re.I):
+                return False
+        elif not re.match(re.escape(identity[0]) + r"\s*,", text, re.I):
+            return False
+        before = _hanging_reference_tail(source, rect, initial_year=publisher)
+        ending = r"\b" if publisher else r"\)?\.?$"
+        if not before or not re.search(r"(?<![\w/])" + re.escape(identity[1]) + ending, before[-1][1], re.I):
+            return False
+        after = _hanging_reference_tail(output, rect, initial_year=publisher)
+        if len(before) != len(after) or any(
+                t != u or max(abs(x-y) for x,y in zip(a,b)) > 1
+                for (a,t),(b,u) in zip(before, after)):
+            return False
+    # The same document coordinates must still carry the full, unique line,
+    # including the reference's distinguishing text, after export.
+    hits = _target_text_candidates(output, text, rect + (-1,-1,1,1))
+    if len(hits) == 1 and all(abs(a-b)<=1 for a,b in zip(hits[0]["rect"],rect)):
+        memo[key] = True
+    return memo[key]
+
+
 def _target_point_for_link(destination: dict[str, Any],
                            paragraphs: list[dict[str, Any]], output_doc: Any,
                            page_mapping: dict[int, int], source_doc: Any,
                            anchor_text: str = "",
                            reference_identity: tuple[str, str] | None = None,
-                           unchanged_pages: frozenset[int] = frozenset()
+                           unchanged_pages: frozenset[int] = frozenset(),
+                           printed_label: str = ""
                            ) -> tuple[int | None, list[float] | None, str]:
     if destination.get("type") != "goto":
         return None, None, ""
@@ -1035,6 +1463,19 @@ def _target_point_for_link(destination: dict[str, Any],
     point = destination.get("point")
     if source_target_page in unchanged_pages and _valid_point(point):
         return output_target_page, list(point), "target_page_preserved"
+    if (destination.get("fit_width") and _valid_point(point)
+            and source_doc[source_target_page].rect == output_target_page_obj.rect):
+        return output_target_page, list(point), "target_horizontal_fit"
+
+    page_name = re.fullmatch(r"page\.(\d+)", destination.get("nameddest") or "")
+    if page_name and _valid_point(point) and 0 <= point[1] < source_doc[source_target_page].rect.height*.08:
+        label = source_doc[source_target_page].get_label() or str(source_target_page+1)
+        if label == page_name[1] == anchor_text.strip():
+            return output_target_page, [point[0], 0.0], "target_page_start"
+
+    if _reference_unchanged(source_doc[source_target_page], output_target_page_obj,
+                            destination, reference_identity):
+        return output_target_page, list(point), "target_reference_preserved"
 
     if reference_identity is not None:
         source_candidates = _reference_candidates(source_doc[source_target_page], reference_identity)
@@ -1066,8 +1507,25 @@ def _target_point_for_link(destination: dict[str, Any],
     # 同一命名目的地的作者/年份与分开的图标签/数字必须共用目标解析。
     # 先验证已知坐标旁的整行文本，原位保留的参考文献不再重找数字。
     if destination.get("nameddest"):
+        equation = _equation_label(source_doc[source_target_page],output_target_page_obj,
+                                   destination,anchor_text)
+        if equation:
+            return output_target_page,equation,"target_equation_preserved"
+        subtable = _subtable_point(source_doc[source_target_page],output_target_page_obj,
+                                   destination,anchor_text)
+        if subtable:
+            return output_target_page,subtable,"target_caption_verified"
+        chart = _publisher_figure(source_doc[source_target_page],output_target_page_obj,
+                                  destination,anchor_text)
+        if chart:
+            return output_target_page,chart,"target_caption_verified"
+        heading = _numbered_heading(source_doc[source_target_page], output_target_page_obj,
+                                    destination, anchor_text) or _publisher_heading(
+            source_doc[source_target_page], output_target_page_obj, destination, anchor_text, printed_label)
+        if heading:
+            return output_target_page, heading, "target_number_verified"
         caption = _publisher_caption(source_doc[source_target_page], output_target_page_obj,
-                                     destination, anchor_text)
+                                     destination, anchor_text, printed_label)
         if caption:
             return output_target_page, caption, "target_caption_verified"
         caption = _caption_point(output_target_page_obj, destination, anchor_text, paragraphs)
@@ -1259,16 +1717,38 @@ def _colored_spans(page):
     return data["colored"]
 
 
-def _uri_boxes(page, rect, uri):
-    """网址换行时分别保留可点击区域，避免把前面的 ISBN 等文字盖在热点里。"""
-    spans = sorted(((box, text, color) for text, color, _, box in _colored_spans(page)
-                    if box.get_area() and (box & rect).get_area() >= box.get_area() * 0.9),
-                   key=lambda item: (item[0].y0, item[0].x0))
-    if (len(spans) < 2 or len({s[2] for s in spans}) != 1
-            or "".join(s[1] for s in spans) != _normalized_text(uri)
-            or spans[-1][0].y0 - spans[0][0].y0 < spans[0][0].height * .6):
-        return [rect]
-    return [s[0] for s in spans]
+def _printed_uri_parts(page, region, uri, text):
+    """Follow a printed URL across line breaks, including black caption text.
+
+    Source PDFs often use a different annotation for each line. Preserve each
+    fragment's offsets within the verified address even if the break moved.
+    """
+    if not uri.startswith(("http://", "https://")):
+        return []
+    text = "".join(text.split()).lstrip("([{<（【")
+    if uri in text:
+        text = uri
+    if len(text) < 4 or uri.count(text) != 1:
+        return []
+    chars = [(c, box) for c, box in _text_chars(page, region) if not c.isspace()]
+    visible = "".join(c for c, _ in chars)
+    if len(visible) != len(chars) or visible.count(uri) != 1:
+        return []
+    start = visible.index(uri) + uri.index(text)
+    rows = []
+    for _, box in chars[start:start+len(text)]:
+        if box.is_empty:
+            continue
+        # Digits and letters may use fonts with different ascent metrics
+        # even on a single baseline. Compare their common vertical span.
+        if (not rows or min(box.y1, rows[-1].y1) - max(box.y0, rows[-1].y0)
+                < .45 * min(box.height, rows[-1].height)):
+            rows.append(pymupdf.Rect(box))
+        elif box.x0 < rows[-1].x0 - box.height or box.x0 > rows[-1].x1 + box.height:
+            return []
+        else:
+            rows[-1] |= box
+    return rows
 
 
 def _source_style(page, rect):
@@ -1324,7 +1804,8 @@ def _translated_label(page, region, style, chunks):
     texts, index = chunks
     _, color, size = style
     spans = sorted(((box.x0, text, box) for text, shade, height, box in _colored_spans(page)
-                    if color == shade and abs(size - height) < size * .1 and region.intersects(box)),
+                    if color == shade and abs(size - height) < size * .1
+                    and region.contains((box.tl+box.br)/2)),
                    key=lambda item: item[0])
     if not spans:
         return None
@@ -1364,14 +1845,237 @@ def _nonempty_link_records(records):
     return [r for r in records if not _as_rect(r["source_from_unrotated"]).is_empty or key(r) not in actual]
 
 
+def _author_list(text):
+    if "," not in text:
+        return ()
+    parts = re.split(r",?\s+(?:and|&)\s+", text)
+    if len(parts) != 2:
+        return ()
+    names = (*re.split(r",\s*",parts[0]),parts[1])
+    if 3<=len(names)<=8 and all(re.fullmatch(r"[A-ZÀ-Þ][A-Za-zÀ-ž'’-]{1,36}",n)for n in names):
+        return names
+    return ()
+
+
+def _associate_printed_pairs(group):
+    """Bind two neighboring links on a single printed reference to each other."""
+    identities = set()
+    for left, right in zip(group, group[1:]):
+        if left["source_page"] != right["source_page"]:
+            continue
+        year = right["source_text"].strip(" \t,.()[];")
+        author = left["source_text"].strip(" \t,.()[];")
+        multiple = _author_list(author)
+        if (not re.fullmatch(r"(?:19|20)\d{2}[a-z]?", year) or
+                not (multiple or _AUTHOR_YEAR_RE.fullmatch(author+", "+year))):
+            continue
+        a, b = (_as_rect(r["source_from_unrotated"]) for r in (left,right))
+        if not a or not b:
+            continue
+        limit = max(a.height, b.height)
+        inline = abs(a.y0-b.y0) <= .5*limit and -3 <= b.x0-a.x1 <= 1.45*limit
+        wrapped = .5*limit < b.y0-a.y0 <= 1.8*limit and b.x0 < a.x0
+        if inline or wrapped:
+            left["_printed_pair"] = (author, year, "author")
+            right["_printed_pair"] = (author, year, "year")
+            if multiple:
+                identities.add((multiple[0],year))
+    identities.update(_wrapped_surnames(group))
+    for head, tail, date in zip(group, group[1:], group[2:]):
+        if not head["source_page"] == tail["source_page"] == date["source_page"]:
+            continue
+        name = head["source_text"].strip(" \t,.()[];")
+        year = date["source_text"].strip(" \t,.()[];")
+        if (not re.fullmatch(r"et\s+al", tail["source_text"].strip(" \t,.()[];"), re.I)
+                or not re.fullmatch(r"[A-Z][A-Za-zÀ-ž'’-]+", name)
+                or not re.fullmatch(r"(?:19|20)\d{2}[a-z]?", year)):
+            continue
+        a, b, c = (_as_rect(r["source_from_unrotated"]) for r in (head, tail, date))
+        if (a.x0 > b.x0 and .5*a.height < b.y0-a.y0 <= 1.85*a.height
+                and abs(b.y0-c.y0) < .35*b.height and -3 <= c.x0-b.x1 <= b.height):
+            identities.add((name, year))
+            head["_printed_pair"] = (name, year, "author")
+            tail["_citation_tail"] = (name, year)
+            date["_printed_pair"] = (name + " et al", year, "year")
+    return identities
+
+
+def _printed_pair_rect(page, region, pair, ordinal=None, *, continuations=None):
+    """Resolve a year using the adjacent name, even when that year occurs many times."""
+    author, year, part = pair
+    chars = _text_chars(page, region)
+    names = re.split(r"\s+(?:and|&)\s+",author)
+    multiple = _author_list(author)
+    if multiple:
+        tokens = [_token_pattern(n).pattern for n in multiple]
+        name = (r"\s*[,，、]\s*".join(tokens[:-1])+
+                r"\s*[,，、]?\s*(?:and|和|与|及|&)\s*"+tokens[-1])
+    elif author.lower().endswith(" et al"):
+        name = _token_pattern(author[:-6]).pattern + r"\s*(?:et\s*al|等人?)"
+    elif len(names) == 2:
+        name = r"\s*(?:and|和|与|及|&)\s*".join(_token_pattern(n).pattern for n in names)
+    else:
+        name = _token_pattern(author).pattern
+        if part == "year":
+            name += (r"(?:\s*(?:et\s*al|等人?)|"
+                     r"\s*(?:and|和|与|及|&)\s*[A-Za-zÀ-ž'’-]{2,40})?")
+    pattern = re.compile(
+        r"(?P<author>" + name + r")\.?\s*[,，(（]?\s*"
+        r"(?:(?:19|20)\d{2}[a-z]?\s*[,，]\s*){0,3}(?P<year>" + re.escape(year) + r")", re.I)
+    text = "".join(value for value, _ in chars)
+    if len(text) != len(chars):
+        return None
+    def adjacent(index):
+        if not 0 < index < len(chars):
+            return False
+        a, b = chars[index-1][1], chars[index][1]
+        return abs(a.y0-b.y0) < .4*a.height and -2 <= b.x0-a.x1 < .35*a.height
+
+    matches = [m for m in pattern.finditer(text)
+               if not (adjacent(m.start()) and re.fullmatch(r"[A-Za-zÀ-ž'’-]", text[m.start()-1]))
+               and not (adjacent(m.end()) and re.fullmatch(r"[0-9a-zA-Z]", text[m.end()]))]
+    if ordinal is not None and ordinal[1] == len(matches) and 0 <= ordinal[0] < len(matches):
+        match = matches[ordinal[0]]
+    elif len(matches) == 1 and ordinal is None:
+        match = matches[0]
+    else:
+        return None
+    if isinstance(part,tuple):
+        start, stop = match.span("author")
+        cut = re.search(_token_pattern(part[1]).pattern, text[start:stop], re.I)
+        if not cut or not cut.start():
+            return None
+        if part[0] == "head":
+            stop = start+cut.start()
+        else:
+            start += cut.start()
+    else:
+        start, stop = match.span(part)
+    box = pymupdf.Rect(chars[start][1])
+    height = box.height
+    lines = []
+    for _, rect in chars[start+1:stop]:
+        if multiple and .65*height<rect.y0-box.y0<=1.9*height and rect.x0<box.x0:
+            lines.append(box)
+            box = pymupdf.Rect(rect)
+            continue
+        box |= rect
+    lines.append(box)
+    if any(r.height>1.65*height for r in lines) or len(lines)>1 and continuations is None:
+        return None
+    if continuations is not None:
+        continuations.extend(lines[1:])
+    return lines[0]
+
+
+def _wrapped_surnames(group):
+    """Recover first-author names split by hyphenation across two print lines."""
+    found = set()
+    for head, middle, year in zip(group, group[1:], group[2:]):
+        if (not head["source_text"].endswith("-")
+                or not head["source_page"] == middle["source_page"] == year["source_page"]):
+            continue
+        a, b, c = (_as_rect(r["source_from_unrotated"]) for r in (head,middle,year))
+        if not (a.x0 > b.x0 and .55*a.height < b.y0-a.y0 <= 1.85*a.height
+                and abs(b.y0-c.y0) < .35*b.height and -3 <= c.x0-b.x1 <= b.height):
+            continue
+        name = (head["source_text"][:-1] + middle["source_text"]).strip(" \t,.()[];")
+        joined = name + " " + year["source_text"]
+        match = _AUTHOR_YEAR_RE.fullmatch(joined.strip(" ();,"))
+        names = _author_list(name)
+        date = year["source_text"].strip(" \t,.()[];")
+        if match or (names and re.fullmatch(r"(?:19|20)\d{2}[a-z]?",date)):
+            identity = match.groups() if match else (names[0],date)
+            found.add(identity)
+            suffix = re.match(r"[A-Za-zÀ-ž'’]+", middle["source_text"])
+            if suffix:
+                head["_printed_pair"] = (name, identity[1], ("head", suffix[0]))
+                middle["_printed_pair"] = (name, identity[1], ("tail", suffix[0]))
+                year["_printed_pair"] = (name, identity[1], "year")
+    return found
+
+
+def _footnote_number(page, rect, destination):
+    """Superscript links can include the edge of a neighboring letter."""
+    if not re.fullmatch(r"Hfootnote\.\d+",destination.get("nameddest") or ""):
+        return None
+    inside = [(c,b) for c,b in _text_chars(page, rect+(-5,-4,5,4))
+              if c.strip() and rect.contains((b.tl+b.br)/2)]
+    code = "".join(c for c,_ in inside)
+    if not re.fullmatch(r"\d{1,3}",code) or max(b.height for _,b in inside) > rect.height*.9:
+        return None
+    anchor = _target_anchor_text(page.parent,destination)
+    if anchor and re.match(r"^"+code+r"(?!\d)", anchor["text"]):
+        return code
+    return None
+
+
+def _whole_label(paragraph,text,source_rect):
+    """Only an entire single-line URI label can become one translated hotspot."""
+    source = _paragraph_box(paragraph)
+    output = _paragraph_text_bbox(paragraph)
+    if (not source or not output or not paragraph.get("output_text_bbox")
+            or min(output.width,output.height,source.width,source.height)<=0
+            or output.height > 1.65*source_rect.height or source.height>1.65*source_rect.height
+            or (source & source_rect).width < source.width*.94):
+        return None
+    before = re.sub(r"\s+","",_normalized_text(paragraph.get("source_text") or ""))
+    actual = re.sub(r"\s+","",_normalized_text(text))
+    return output if len(actual)>=9 and before==actual else None
+
+
+def obscuring_citations(links, width):
+    """Identify erroneous full lines between two ends of a split citation.
+
+    TeX can extend one reference from the bottom of the left column through
+    every line on the right, obscuring unrelated references. Keep both ends
+    and all genuine links inside the affected column.
+    """
+    groups = {}
+    for i,link in enumerate(links):
+        name = link.get("nameddest")
+        if (isinstance(name,str) and name.lower().startswith("cite.")
+                and isinstance(link.get("from"),pymupdf.Rect) and not link["from"].is_empty):
+            groups.setdefault(name,[]).append((i,link["from"]))
+    hidden = set()
+    for name,entries in groups.items():
+        if len(entries)<6:
+            continue
+        rows = sorted(((i,b) for i,b in entries if b.x0 >= .48*width and b.width>=.25*width),
+                      key=lambda item:item[1].y0)
+        if len(rows)<4:
+            continue
+        last = rows[-1][1]
+        if (any(max(abs(r.x0-last.x0),abs(r.x1-last.x1))>.01*width for _,r in rows)
+                or any(not 0 < b.y0-a.y0 <= 1.8*max(a.height,b.height)
+                       for (_,a),(_,b) in zip(rows,rows[1:]))):
+            continue
+        narrow = [r for _,r in entries if r.width<.18*width and
+                  abs(r.y0-last.y1)<2*max(r.height,last.height)]
+        if not (any(r.x1<=width/2 for r in narrow)
+                and any(abs(r.x0-last.x0)<.02*width for r in narrow)):
+            continue
+        covered = {key for key,items in groups.items() if key!=name
+                   for _,r in items if r.width < .18*width
+                   and any((r.tl+r.br)/2 in box for _,box in rows)}
+        if len(covered)>=2:
+            hidden.update(i for i,_ in rows)
+    return hidden
+
+
 def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
                   unchanged_pages: frozenset[int] = frozenset()) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for page_index, page in enumerate(source_doc):
-        for link in page.get_links():
+        links = page.get_links()
+        obscuring = obscuring_citations(links,page.rect.width)
+        for idx,link in enumerate(links):
+            if idx in obscuring:
+                continue
             rect = _visible_rect_to_unrotated(link.get("from"), page)
             destination = _resolve_destination(source_doc, link)
             style = None
+            cluster = None
             if page_index in unchanged_pages and (
                     destination.get("type") != "goto" or destination["page"] in unchanged_pages):
                 under = line = ""
@@ -1387,9 +2091,30 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
                 if style and style[0] in _normalized_text(under):
                     under = style[0]
                 if destination.get("type") == "uri":
+                    if "\n" in under and not style:
+                        visible = _centered_link_text(page, rect)
+                        if (visible and len(visible[0]) >= 4
+                                and (visible[0] in destination.get("uri", "")
+                                     or not re.search(r"https?://", under, re.I))):
+                            under = visible[0]
                     anchor = _anchor_from_uri(under, destination.get("uri", ""))
                 else:
-                    anchor = _anchor_from_text(under, line)
+                    name = destination.get("nameddest") or ""
+                    citation = name.lower().startswith("cite.")
+                    number = under.strip(" \r\n\t,.[];").isdigit()
+                    focused = (_centered_link_text(page, rect)
+                               if destination.get("type") == "goto" and
+                               (name.startswith("PAX@") or citation or number) else None)
+                    if focused:
+                        token, printed_line, label, cluster = focused
+                        if name.startswith("PAX@") or citation or cluster:
+                            under, line = token, printed_line
+                    footnote = _footnote_number(page,rect,destination)
+                    anchor = _anchor_from_text(footnote or under, footnote or (under if citation else line))
+                    if cluster:
+                        anchor.update(type="number", text=under, number=under, label="reference")
+                    elif focused and label and not citation and re.fullmatch(r"(?:\d+|[A-Z])(?:\.\d+)*", under):
+                        anchor.update(text=under, number=under, type="number", label=label, printed_label=label)
                 paragraph = _find_source_paragraph(rect, page_index, paragraphs)
             records.append({
                 "kind": _KIND_NAMES.get(int(link.get("kind", KIND_NONE)), "unknown"),
@@ -1399,6 +2124,7 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
                 "source_from_unrotated": _rect_list(rect),
                 "source_text": _preview(under, 120),
                 "source_line": _preview(line, 200),
+                "_cluster": cluster,
                 "anchor": anchor,
                 "_style": style,
                 "destination": destination,
@@ -1415,10 +2141,20 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
         if destination.get("type") == "uri" and paragraph:
             labels.setdefault((record["source_page"], paragraph["id"]), []).append(record)
         if destination.get("type") == "goto":
-            key = (destination.get("page"), destination.get("nameddest"),
-                   tuple(destination.get("point") or ()))
+            name = destination.get("nameddest")
+            point = tuple(destination.get("point") or ())
+            # A PAX-generated name serializes the annotation, even when
+            # author and year point at the very same reference. Only group
+            # annotations with a matching page, point and publisher prefix.
+            if point and name and name.startswith("PAX@"):
+                name = re.sub(r"(?<=\.pax)@\d+$","",name)
+            key = (destination.get("page"),name,point)
             groups.setdefault(key, []).append(record)
     for group in labels.values():
+        if len(group)==1:
+            r=group[0]
+            r["_whole_label"] = _whole_label(r["source_paragraph"],r["source_text"],
+                                            _as_rect(r["source_from_unrotated"]))
         if (len({r["destination"]["uri"] for r in group}) == 1
                 and all(r["_style"] and r["anchor"]["type"] == "text"
                         and not re.search(r"https?:|www\.|//", r["source_text"], re.I) for r in group)
@@ -1429,6 +2165,8 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
     wrapped = {}
     for group in groups.values():
         name = group[0]["destination"].get("nameddest") or ""
+        wrapped_names = (_associate_printed_pairs(group)
+                         if name.lower().startswith(("cite.", "pax@")) else set())
         publisher = re.fullmatch(r"(fig(?:ure)?|tab(?:le)?)[.:-]?\d+", name, re.I)
         if publisher:
             numbers = {r["source_text"].strip(" \t.,()") for r in group
@@ -1444,7 +2182,7 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
         author_votes, year_votes = [], []
         for index, record in enumerate(group):
             under = record["source_text"]
-            if re.fullmatch(r"(?:et\s+)?al\.?", under, re.I):
+            if not record.get("_citation_tail") and re.fullmatch(r"(?:et\s+)?al\.?", under, re.I):
                 # A line starting with "et al." does not contain its author's
                 # name. Check the original line break, not the destination ID.
                 page_index = record["source_page"]
@@ -1476,6 +2214,8 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
                 center = (rect.tl + rect.br) / 2
                 local = {pair for box, pair in wrapped[page_index] if box.contains(center)}
                 identities.update(local or {identity})
+        if wrapped_names and {p[1] for p in identities} <= {p[1] for p in wrapped_names}:
+            identities = wrapped_names
         if len(identities) == 1:
             identity = next(iter(identities))
             for record in group:
@@ -1483,6 +2223,19 @@ def _source_links(source_doc: Any, paragraphs: list[dict[str, Any]],
         elif len(identities) > 1:
             for record in group:
                 record["_reference_ambiguous"] = True
+        occurrences = {}
+        for record in group:
+            pair = record.get("_printed_pair")
+            identity = record.get("_reference_identity")
+            if not pair and identity and record["source_text"].strip(" \t,.()[];") == identity[1]:
+                pair = (*identity, "year")
+                record["_printed_pair"] = pair
+            if pair:
+                occurrences.setdefault((record["source_page"],pair),[]).append(record)
+        for siblings in occurrences.values():
+            if len(siblings)>1:
+                for index, record in enumerate(siblings):
+                    record["_pair_ordinal"] = (index,len(siblings))
     return records
 
 
@@ -1515,14 +2268,16 @@ def _assign_group_ordinals(records: list[dict[str, Any]]) -> dict[int, tuple[int
             # 同一段的 [7] 与 [4, 7] 各占一次 7。跨组计数，否则孤立的
             # [7] 也会抢占已定位到 [4, 7] 的那个数字。
             mentions.setdefault(key, []).append(index)
-            group_text, numbers = _citation_numbers(record.get("source_line", ""))
-            if numbers and int(text) in numbers:
-                key = (int(paragraph["id"]), "cluster:" + group_text)
-                record["_cluster"] = {
-                    "text": group_text,
-                    "numbers": numbers,
-                    "index": numbers.index(int(text)),
-                }
+            if not record.get("_cluster"):
+                group_text, numbers = _citation_numbers(record.get("source_line", ""))
+                if numbers and int(text) in numbers:
+                    record["_cluster"] = {
+                        "text": group_text,
+                        "numbers": numbers,
+                        "index": numbers.index(int(text)),
+                    }
+            if record.get("_cluster"):
+                key = (int(paragraph["id"]), "cluster:" + record["_cluster"]["text"])
         groups.setdefault(key, []).append(index)
     result: dict[int, tuple[int, int]] = {}
     for indexes in (*groups.values(), *mentions.values()):
@@ -1547,9 +2302,12 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
     record = dict(record)
     record["output"] = {}
     if record.get("_reference_ambiguous"):
-        record["status"] = "unresolved"
-        record["reason"] = "target_anchor_ambiguous"
-        return record
+        original = destination.get("page")
+        if (original not in page_mapping or
+                not _reference_unchanged(source_doc[original], output_doc[page_mapping[original]], destination)):
+            record["status"] = "unresolved"
+            record["reason"] = "target_anchor_ambiguous"
+            return record
     if destination.get("type") == "unsupported":
         record["status"] = "unsupported"
         record["reason"] = destination.get("reason", "unsupported")
@@ -1593,15 +2351,43 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
 
     tail = record.get("_citation_tail")
     colored = _styled_hotspot(output_page, record.get("_style"), region)
+    pair = record.get("_printed_pair")
+    paired = None
+    continuations = []
+    if pair:
+        if record.get("_pair_ordinal"):
+            paired = _printed_pair_rect(output_page, _page_text_rect(output_page), pair,
+                                        record["_pair_ordinal"],continuations=continuations)
+        if paired is None:
+            paired = _printed_pair_rect(output_page, region, pair,continuations=continuations)
+    uri_parts = []
+    if (source_page_index not in unchanged_pages and destination.get("type") == "uri"
+            and anchor.get("label") == "url"):
+        uri_parts = _printed_uri_parts(output_page, region, destination["uri"], anchor["text"])
     if source_page_index in unchanged_pages:
         rect = _as_rect(record["source_from_unrotated"])
         record["mapped_by"] = "geometry"
+    elif uri_parts:
+        rect = uri_parts[0]
+        record["anchor"]["mapped"] = "printed_url"
+    elif (destination.get("type") == "uri" and
+          (output_paragraph is None or anchor.get("type") == "graphics")
+          and _same_uri_ink(source_page, output_page, _as_rect(record["source_from_unrotated"]))):
+        rect = _as_rect(record["source_from_unrotated"])
+        record["anchor"]["mapped"] = "preserved_link_text"
     elif tail:
         rect = _citation_tail_rect(output_page, region, tail, expected)
         if rect is None:
             record.update(status="unresolved", reason="citation_tail_not_verified")
             return record
         record["anchor"]["mapped"] = "citation_tail"
+    elif paired is not None:
+        rect = paired
+        record["anchor"]["mapped"] = "author_year_pair"
+    elif cluster_rect is not None:
+        rect = cluster_rect
+        record["mapped_by"] = "citation_cluster"
+        record["anchor"]["mapped"] = "citation_cluster"
     elif colored is not None:
         rect = colored
         record["anchor"]["mapped"] = "styled_text"
@@ -1616,13 +2402,18 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
             record["reason"] = reason
             return record
         record["anchor"]["mapped"] = "graphics_geometry"
-    elif cluster_rect is not None:
-        rect, reason = cluster_rect, ""
-        record["mapped_by"] = "citation_cluster"
-        record["anchor"]["mapped"] = "citation_cluster"
     else:
         rect, reason = _find_anchor_rect(
             output_page, anchor, region, expected, ordinal, group_size)
+        if (rect is None and destination.get("type") == "uri" and output_paragraph
+                and _same_uri_ink(source_page, output_page, _as_rect(record["source_from_unrotated"]))):
+            rect = _as_rect(record["source_from_unrotated"])
+            record["anchor"]["mapped"] = "preserved_link_text"
+        if rect is None and output_paragraph and record.get("_whole_label"):
+            box=record["_whole_label"]
+            if _page_text_rect(output_page).contains(box) and _text_chars(output_page,region):
+                rect,reason=box,""
+                record["anchor"]["mapped"]="translated_whole_label"
         if rect is None and output_paragraph and record.get("_label_chunks"):
             rect = _translated_label(output_page, region, record["_style"], record["_label_chunks"])
             if rect:
@@ -1668,8 +2459,7 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
             return record
 
     if destination.get("type") == "uri":
-        boxes = ([rect] if source_page_index in unchanged_pages or anchor.get("label") != "url"
-                 else _uri_boxes(output_page, rect, destination["uri"]))
+        boxes = uri_parts or [rect]
         xref = _insert_link(output_doc, output_page, boxes[0], destination, None, None)
         record["output"] = {"page": output_page_index, "from": _rect_list(boxes[0]),
                             "uri": destination["uri"], "xref": xref}
@@ -1681,6 +2471,7 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
             destination, paragraphs, output_doc, page_mapping, source_doc,
             anchor_text=str(record.get("_caption_number") or (record.get("anchor") or {}).get("text") or ""),
             reference_identity=record.get("_reference_identity"),
+            printed_label=anchor.get("printed_label", ""),
             unchanged_pages=unchanged_pages)
         if target_page is None or target_point is None:
             record["status"] = "unresolved"
@@ -1693,6 +2484,10 @@ def _restore_one(record: dict[str, Any], output_doc: Any, source_doc: Any,
             "target_page": target_page, "target_to": _point_list(target_point),
             "xref": xref,
         }
+        if record["anchor"].get("mapped")=="author_year_pair":
+            for box in continuations:
+                _insert_link(output_doc,output_page,box,destination,target_page,target_point)
+                record["output"].setdefault("continuations",[]).append(_rect_list(box))
         if target_reason:
             record["target_note"] = target_reason
     record["status"] = "restored"

@@ -86,7 +86,10 @@ class RunnerFigureBackgroundTests(unittest.TestCase):
                     if split == '1':
                         background.inject_backgrounds(str(output_path), str(source_path),
                                                       state['figure_background_plans'], page_numbers=[0])
-                    runner._inject_figure_backgrounds({'result': str(output_path)}, state, '')
+                    job = {'result': str(output_path)}
+                    runner._postprocess_mono(job, state, '')
+                    self.assertEqual(job['result'], str(output_path))
+                    self.assertEqual(state['mono_postprocess_save_count'], int(split == '0'))
                     with pymupdf.open(source_path) as source, pymupdf.open(output_path) as output:
                         self.assertEqual(source[0].get_pixmap(dpi=150, clip=region).samples,
                                          output[0].get_pixmap(dpi=150, clip=region).samples)
@@ -218,7 +221,10 @@ class RunnerFigureBackgroundTests(unittest.TestCase):
         state = {'figure_background_plans': {1: plan, 3: plan},
                  'figure_background_config': config}
         with mock.patch.object(sys, 'argv', ['runner', '--files', str(source_path)]):
-            runner._inject_figure_backgrounds({'result': str(output_path)}, state, '')
+            job = {'result': str(output_path)}
+            runner._postprocess_mono(job, state, '')
+            self.assertEqual(job['result'], str(output_path))
+            self.assertTrue(state['figure_background_injected'])
         with pymupdf.open(source_path) as source, pymupdf.open(output_path) as output:
             for out_index, src_index in enumerate((1, 3)):
                 self.assertEqual(source[src_index].get_pixmap(dpi=150).samples,
@@ -233,13 +239,18 @@ class RunnerFigureBackgroundTests(unittest.TestCase):
         with pymupdf.open() as output:
             output.new_page()
             output.save(output_path)
-        helper = types.SimpleNamespace(was_injected=lambda path: False,
-                                       inject_backgrounds=mock.Mock(side_effect=OSError('write failed')))
-        state = {'result': str(output_path)}
-        with mock.patch.object(sys, 'argv', ['runner', '--files', 'source.pdf']), \
+        source_path = directory / 'source.pdf'
+        source_path.write_bytes(output_path.read_bytes())
+        inject = mock.Mock(side_effect=OSError('write failed'))
+        helper = types.SimpleNamespace(was_injected=lambda path: False, inject_backgrounds_document=inject)
+        state = {'result': str(output_path), 'dual_result': 'dual.pdf'}
+        with mock.patch.object(sys, 'argv', ['runner', '--files', str(source_path)]), \
                 mock.patch.object(runner, '_figure_background_helper', return_value=helper):
-            runner._inject_figure_backgrounds(state, {'figure_background_plans': {0: object()}}, '')
+            runner._postprocess_mono(state, {'figure_background_plans': {0: object()}}, '')
+        inject.assert_called_once()
         self.assertFalse(state.get('result'))
+        self.assertFalse(state.get('dual_result'))
+        self.assertEqual(output_path.read_bytes(), source_path.read_bytes())
         self.assertEqual(state['error_kind'], 'figure_background')
 
 

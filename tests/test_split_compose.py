@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pymupdf as fitz
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon/content/python'))
 import ztf_split_compose as compose
+from tests.pdf_delivery_benchmark import layout_entry
 
 class SplitComposeFixture:
     def setUp(self):
@@ -47,8 +48,7 @@ class SplitComposeFixture:
         self.events=[]
         return compose.compose_split_document(str(self.source),str(self.mono),layout,str(self.output),log=self.events.append)
     def layout(self, doc):
-        _,ref=doc.xref_get_key(-1,'Info')
-        return json.loads(doc.xref_get_key(int(ref.split()[0]),'ZTFSplitLayout')[1])
+        return json.loads(layout_entry(doc)[1])
 
     def graphic_fixture(self):
         layout=self.fixture()
@@ -267,6 +267,7 @@ class SplitComposeTests(SplitComposeFixture,unittest.TestCase):
         with fitz.open(self.output) as doc:
             self.assertIn('ZHSPAN0',doc[0].get_text())
             self.assertIn('LEFTB',doc[2].get_text());self.assertIn('RIGHTB',doc[2].get_text())
+            self.assertEqual([p.get_label() for p in doc],["1a","1b","2a","2b","3a","3b"])
             self.assertIn('ZHLEFT1',doc[3].get_text())
             self.assertTrue(all(p.rect.width==400 for p in doc))
         native_filter=compose._filter
@@ -277,10 +278,10 @@ class SplitComposeTests(SplitComposeFixture,unittest.TestCase):
         with patch.object(compose,'_filter',side_effect=bad_source_page):
             self.assertEqual(self.run_compose(layout)['fallback_pages'],2)
         content_boxes=compose._content_boxes
-        def bad_chinese_page(page):
+        def bad_chinese_page(page, glyphs=None):
             if 'ZHLEFT2' in page.get_text():
                 raise RuntimeError('PRIVATE extent extraction')
-            return content_boxes(page)
+            return content_boxes(page, glyphs)
         with patch.object(compose,'_content_boxes',side_effect=bad_chinese_page):
             self.assertEqual(self.run_compose(layout)['fallback_pages'],2)
         mapping['pdf_path']=str(self.root/'missing.pdf')
@@ -295,6 +296,7 @@ class SplitComposeTests(SplitComposeFixture,unittest.TestCase):
         self.run_compose(layout)
         with fitz.open(self.output) as doc:
             self.assertEqual(doc[0].get_text().strip(),'SINGLE')
+            self.assertEqual([doc[0].get_label(),doc[1].get_label()],["1a","1b"])
             self.assertEqual(doc[0].rect.width,doc[1].rect.width)
             self.assertGreater(doc[1].rect.height,550)
             self.assertIn('ZHOVERFLOW',doc[1].get_text())

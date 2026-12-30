@@ -219,6 +219,32 @@ class OutputDiscoveryTest(unittest.TestCase):
 
 
 class FragmentIdentifierTest(unittest.TestCase):
+    def test_leading_colon_belongs_to_the_confirmed_previous_page(self):
+        links = [dict(id=10,layout_label="text",fragment_id="n",continues_in=11),
+                 dict(id=11,layout_label="text",fragment_id="n",continued_from=10)]
+        move = runner._style_guards().place_continuation_commas
+        for ending in ("方法", "方法："):
+            output = [dict(id=10,output="不同研究使用以下"+ending),dict(id=11,output="：使用函数")]
+            self.assertEqual(move(links,output,runner._BODY_TEXT_LAYOUT_LABELS),1)
+            self.assertTrue(output[0]["output"].endswith("方法："))
+            self.assertEqual(output[1]["output"],"使用函数")
+        output = [dict(id=10,output="以下方法"),dict(id=11,output="：使用函数")]
+        links[0].pop("continues_in")
+        self.assertFalse(move(links,output,runner._BODY_TEXT_LAYOUT_LABELS))
+
+    def test_continuation_below_a_portrait_requires_an_unfinished_prior_sentence(self):
+        move = runner._style_guards().place_continuation_commas
+        for previous, sparse, expected in [
+                ("Her work includes reviewing",False,1),
+                ("Her work includes reviewing.",False,0),
+                ("Her work includes reviewing",True,0)]:
+            inputs = [dict(id=4,input=previous,layout_label="plain text"),
+                      dict(id=5,input="for several professional publications.",layout_label="plain text")]
+            answers = [dict(id=4,output="她参与审稿"),dict(id=5,output="，并为多家刊物工作。")]
+            self.assertEqual(move(inputs, answers, runner._BODY_TEXT_LAYOUT_LABELS,
+                                  allow_adjacent=not sparse), expected)
+            self.assertEqual(answers[0]["output"]+answers[1]["output"],"她参与审稿，并为多家刊物工作。")
+
     def test_comma_moves_outside_style_to_the_matched_prefix_only(self):
         entries = [{"id": 0, "layout_label":"text", "fragment_id":"x"},
                    {"id": 1, "layout_label":"figure_caption"},
@@ -290,6 +316,15 @@ class FragmentIdentifierTest(unittest.TestCase):
                 self.assertEqual(runner._complete_fragment_ending(left, second), (left, second))
         self.assertEqual(runner._complete_fragment_ending(left, "of protocols. The next sentence is here."),
                          (left+" of protocols.", "The next sentence is here."))
+
+    def test_wrapped_word_and_plain_function_finish_the_previous_sentence(self):
+        left="The workers aggregate all available measurements at the corresponding loca-"
+        rest="The next sentence describes the other cases."
+        end="tion, g(x,y). "
+        self.assertEqual(runner._complete_fragment_ending(left,end+rest),
+                         (left[:-1]+end.strip(),rest))
+        for right in ("tion, {v1}. "+rest,"tion, g(x,y). Short.",end,"tion<z> expanded.", "time. "+rest):
+            self.assertEqual(runner._complete_fragment_ending(left,right),(left,right))
 
     def test_missing_model_in_a_continuation_cannot_hide_behind_a_sentence_stop(self):
         src = "of ABC-SCD. This leads to better results in the experiments."

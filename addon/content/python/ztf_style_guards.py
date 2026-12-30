@@ -31,6 +31,7 @@ from typing import Any, Iterable
 _STYLE_TAG_RE = re.compile(r"<style\b[^>]*>|</style\s*>", re.I)
 _STYLE_OPEN_RE = re.compile(r"<style id='(?P<id>[^']+)'>", re.I)
 _EMPTY_STYLE_RE = re.compile(r"(?P<open><style id='\d+'>)(?P<gap>\s*)</style>")
+_PLAIN_STYLE_RE = re.compile(r"(?P<open><style id='\d+'>)(?P<body>[^<>]+)</style>")
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _NUMBER_RE = re.compile(r"^[\s\[\](){}0-9.,;:!?+\-\u2013\u2014/]+$")
 _MARKER_RE = re.compile(
@@ -221,7 +222,7 @@ def citation_span_issues(
 
 
 def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=True) -> int:
-    """Move a leading comma or linked full stop to the preceding prose run.
+    """Move the leading punctuation of a continuation to the prior prose run.
 
     A sentence may cross a column *and* a page. In that case only the second
     boundary carries a sibling id. The adjacent-item rule is restricted to
@@ -239,15 +240,15 @@ def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=Tr
         if not tail or current.get("layout_label") not in body_labels:
             continue
         match = re.match(
-            r"""^\s*(?P<tag><style\s+id=(?:'\d+'|"\d+")>\s*)?(?P<mark>[,，。])\s*(?=[\u3400-\u9fff])""",
+            r"""^\s*(?P<tag><style\s+id=(?:'\d+'|"\d+")>\s*)?(?P<mark>[,，。:：])\s*(?=[\u3400-\u9fff])""",
             tail["output"],
         )
         if not match:
             continue
-        mark = "。" if match["mark"] == "。" else "，"
-        # A period may close a sentence only across a confirmed two-way link.
+        mark = {",": "，", ":": "："}.get(match["mark"], match["mark"])
+        # A period or colon can move only across a confirmed two-way link.
         # Do not infer this from mere adjacency, or move the wrapper with it.
-        linked_only = mark == "。" or match["tag"]
+        linked_only = mark in "。：" or match["tag"]
         if current.get("continued_from") is not None:
             prior = by_id.get(str(current["continued_from"]))
             if not prior or prior.get("fragment_id") != current.get("fragment_id"):
@@ -255,21 +256,30 @@ def place_continuation_commas(inputs, outputs, body_labels, *, allow_adjacent=Tr
             if linked_only and (not current.get("fragment_id") or
                                 str(prior.get("continues_in")) != str(current.get("id"))):
                 continue
-        elif (not linked_only and allow_adjacent and i and current.get("fragment_part") == "first"
+        elif (not linked_only and allow_adjacent and i
               and re.match(r"^[a-z]", current.get("input") or "")
               and tail["output"][match.end():].startswith(("并", "但", "而", "且"))):
             prior = inputs[i - 1]
+            if current.get("fragment_part") != "first":
+                # When a column widens below a portrait there may be no
+                # fragment link. Require evidence on both sides in the source.
+                if (current.get("fragment_id") or prior.get("fragment_id")
+                        or not re.match(r"^(?:for|of|and|but|with|from|through)\s", current["input"])
+                        or not re.search(r"[a-z]{3,}\s*$", prior.get("input") or "")):
+                    continue
         else:
             continue
         head = translated.get(str(prior.get("id")))
         if not head or head is tail or prior.get("layout_label") not in body_labels:
             continue
         text = head["output"].rstrip()
-        if not re.search(r"[\u3400-\u9fff]", text) or text.endswith(tuple("。！？：；.!?:;")):
+        if not re.search(r"[\u3400-\u9fff]", text) or text.endswith(tuple("。！？；.!?;")):
             continue
-        if mark == "。" and text.endswith(("，", ",", "、")):
+        if mark != "：" and text.endswith(("：", ":")):
             continue
-        if not text.endswith(("，", ",")):
+        if mark != "，" and text.endswith(("，", ",", "、")):
+            continue
+        if not text.endswith(("，", ",", "：", ":")):
             head["output"] = text + mark
         tail["output"] = (match["tag"] or "") + tail["output"][match.end():]
         moved += 1
@@ -309,6 +319,71 @@ def prune_empty_styles(translate_input: Any) -> Any:
     result = copy.copy(translate_input)
     result.unicode = clean
     result.placeholders = [p for p in placeholders if getattr(p, "left_placeholder", None) not in removed]
+    return result
+
+
+def _plain_black(instructions: str) -> bool:
+    """Accept only explicit, default black fill and stroke, with no other operators."""
+    states = {}
+    numbers = []
+    # BabelDOC may defer materializing the paint instructions until str().
+    for token in str(instructions or "").split():
+        if token in ("g", "G", "rg", "RG", "k", "K"):
+            key = token.lower()
+            if len(numbers) != {"g": 1, "rg": 3, "k": 4}[key]:
+                return False
+            states[token.islower()] = numbers
+            numbers = []
+        elif re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", token):
+            numbers.append(float(token))
+        else:
+            return False
+    return not numbers and all(c in ([0], [0,0,0], [0,0,0,1]) for c in states.values())
+
+
+def prune_default_styles(translate_input: Any) -> Any:
+    """Drop wrappers that reselect the paragraph face, size and black ink.
+
+    A link can leave a sequence of colour operators ending in black on the
+    *next* run. Keep the link and all actual formatting. Preserve the original
+    input for rollback and do not renumber the remaining placeholders.
+    """
+    text = getattr(translate_input, "unicode", None)
+    base = getattr(translate_input, "base_style", None)
+    font = getattr(base, "font_id", None)
+    size = getattr(base, "font_size", None)
+    if not text or not font or not size or "<style " not in text:
+        return translate_input
+    state = getattr(base, "graphic_state", None)
+    if not _plain_black(getattr(state, "passthrough_per_char_instruction", "") or ""):
+        return translate_input
+    reserved = getattr(translate_input, "original_placeholder_tokens", {}) or {}
+    candidates = {}
+    for p in _rich_placeholders(translate_input.placeholders):
+        style = getattr(p.composition, "pdf_style", None)
+        value = _span_text(p)
+        if (getattr(style, "font_id", None) == font
+                and abs((getattr(style, "font_size", 0) or 0) - size) < .01
+                and p.right_placeholder == "</style>" and p.left_placeholder not in reserved
+                and value.strip() and not is_citation_text(value)
+                and _plain_black(_span_instruction(p)) and text.count(p.left_placeholder) == 1):
+            candidates[p.left_placeholder] = _compact(value)
+    if not candidates:
+        return translate_input
+    removed = set()
+
+    def unwrap(match):
+        if candidates.get(match["open"]) != _compact(match["body"]):
+            return match[0]
+        removed.add(match["open"])
+        return match["body"]
+
+    clean = _PLAIN_STYLE_RE.sub(unwrap, text)
+    if not removed:
+        return translate_input
+    result = copy.copy(translate_input)
+    result.unicode = clean
+    result.placeholders = [p for p in translate_input.placeholders if getattr(p, "left_placeholder", None) not in removed]
     return result
 
 

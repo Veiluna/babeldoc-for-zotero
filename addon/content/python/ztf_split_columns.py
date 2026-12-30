@@ -72,12 +72,37 @@ def detect_document_columns(
     return DocumentColumns(1, 'single', None, ('single_no_evidence',))
 
 
+def _continuous_row(line, mid):
+    """A column boundary may fall in an ordinary space within one caption."""
+    if not line.x0 < mid < line.x1:
+        return False
+    letters = [c for c in _characters(line) if c.paragraph >= 0 and c.text.strip()]
+    left = max((c for c in letters if c.x1 <= mid), key=lambda c:c.x1, default=None)
+    right = min((c for c in letters if c.x0 >= mid), key=lambda c:c.x0, default=None)
+    if not left or not right or left.paragraph != right.paragraph:
+        return False
+    height = min(left.y1-left.y0, right.y1-right.y0)
+    if height <= 0 or right.x0-left.x1 > .7*height or abs(right.y1-left.y1) > .4*height:
+        return False
+    local = [c for c in letters if c.paragraph == left.paragraph]
+    return sum(c.x1<=mid for c in local)>=3 and sum(c.x0>=mid for c in local)>=3
+
+
+def _aligned(a, b):
+    """A common baseline or most of the same line, not a chain of overlaps."""
+    if a.baseline == b.baseline:
+        return True
+    height = min(a.y1-a.y0, b.y1-b.y0)
+    return (height > 0 and abs(a.baseline-b.baseline) <= .45*height
+            and min(a.y1,b.y1)-max(a.y0,b.y0) >= .5*height)
+
+
 def detect_columns(
     page: int, width: float, height: float, lines: Sequence[Line],
     margins: Mapping[int, MarginReason], document: DocumentColumns,
     figure_boxes: Sequence[tuple[float, float, float, float]] = (),
 ) -> PageColumns:
-    """视觉行有任一字符压中线即整行跨栏；段落以其各字符归属汇总。"""
+    """跨中线的文字和与之直接对齐的同排文字共享，段落按各字形归属汇总。"""
     _validate(width, height, lines, figure_boxes)
     mid = width / 2
     figures = [b for b in figure_boxes if b[0] < mid < b[2]] if document.columns == 2 else []
@@ -86,8 +111,14 @@ def detect_columns(
     spanning = set()
     if document.columns == 2:
         for row in build_rows(body):
-            if any(char.x0 < mid < char.x1 for i in row for char in _characters(body[i])):
-                spanning.update(body_positions[i] for i in row)
+            crossing = {i for i in row if any(c.x0 < mid < c.x1 for c in _characters(body[i]))
+                        or _continuous_row(body[i],mid)}
+            # Stacked formulas and superscripts can connect many physical
+            # lines. A spanning caption cannot absorb the left column just
+            # because a tall delimiter in the right column touches it.
+            if crossing:
+                spanning.update(body_positions[i] for i in row
+                                if i in crossing or any(_aligned(body[i],body[j]) for j in crossing))
         spanning.update(i for i in body_positions if any(_inside(lines[i], b) for b in figures))
     assignments = []
     paragraphs = {}

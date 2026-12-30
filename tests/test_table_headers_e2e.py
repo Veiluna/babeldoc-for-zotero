@@ -22,9 +22,6 @@ import pymupdf
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = ROOT / "addon" / "content" / "python" / "ztf_babeldoc_runner.py"
-RUNNER_JS = ROOT / "addon" / "content" / "modules" / "runner.js"
-HELPER_DIR = ROOT / "addon" / "content" / "python"
 ARTIFACTS = ROOT / "build" / "table-headers"
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 LATIN_RE = re.compile(r"[A-Za-z]")
@@ -40,26 +37,8 @@ NOTE_LINE_2 = (
 )
 
 sys.path.insert(0, str(Path(__file__).parent))
+from runner_deployment import deploy_runner  # noqa: E402
 from mock_openai_server import MockOpenAIHandler, MockOpenAIServer, _prompt_items  # noqa: E402
-
-
-def _runner_js_helpers() -> list[str]:
-    source = RUNNER_JS.read_text(encoding="utf-8")
-    block = re.search(r"var pythonHelpers = \[(.*?)\];", source, re.S)
-    assert block is not None, "runner.js 中未找到 pythonHelpers 复制清单"
-    helpers = re.findall(r'\["([^"]+\.py)"', block.group(1))
-    assert helpers
-    return helpers
-
-
-def _deploy(destination: Path) -> Path:
-    shutil.rmtree(destination, ignore_errors=True)
-    destination.mkdir(parents=True)
-    deployed_runner = destination / RUNNER.name
-    shutil.copyfile(RUNNER, deployed_runner)
-    for helper in _runner_js_helpers():
-        shutil.copyfile(HELPER_DIR / helper, destination / helper)
-    return deployed_runner
 
 
 def _draw_table(page: pymupdf.Page) -> None:
@@ -205,7 +184,7 @@ class TableHeadersE2ETest(unittest.TestCase):
         ARTIFACTS.mkdir(parents=True, exist_ok=True)
         cls.source = ARTIFACTS / "tables.pdf"
         _write_fixture(cls.source)
-        cls.deployed_runner = _deploy(ARTIFACTS / "deployed")
+        cls.deployed_runner = deploy_runner(cls, ARTIFACTS)
         cls.destination = ARTIFACTS / "run"
         (cls.completed, cls.result, cls.requests, cls.inputs) = _run_runner(
             cls.deployed_runner, cls.source, cls.destination,

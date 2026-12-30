@@ -8,7 +8,7 @@ import json
 import logging
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, NamedTuple
 
 _OPEN = "（([【《“‘〈「『〔〖"
@@ -18,6 +18,7 @@ _SEPARATORS = "/?.&#=_-;；"
 _TOKEN = re.compile(
     r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\u3400-\u9fff，。；（）]+|"
     r"(?:图|表|式)\s*[（(]?\d+(?:\.\d+)*[）)]?|"
+    r"[A-Za-z][A-Za-z0-9_-]*\d(?:\.\d+)+|"
     r"\d*[A-Za-z_][A-Za-z0-9_\-]*|\d+(?:[.,]\d+)*%?"
 )
 _CITATION = re.compile(r"[（(]([^()（）]+)[）)]")
@@ -55,6 +56,77 @@ def clean_citation_boundaries(paragraph):
         short.box.x2 = max(_visible_box(c).x2 for c in kept)
         parts[i] = copy.copy(left)
         parts[i].pdf_formula = short
+
+
+def fit_small_caption(paragraph):
+    """Use a small-caps caption's spare space for readable Chinese type."""
+    if getattr(paragraph,"layout_label",None) not in {"table_caption","figure_caption","table_title"}:
+        return
+    style, box = getattr(paragraph,"pdf_style",None),getattr(paragraph,"box",None)
+    size = getattr(style,"font_size",0) or 0
+    if not box or not 5.8 <= size < 7.4:
+        return
+    text = getattr(paragraph,"unicode","") or ""
+    if not re.search(r"[\u3400-\u9fff]", text):
+        return
+    target = min(7.6, size*1.2)
+    # Leave the final fitting decision to the native caption renderer. Do
+    # not enlarge dense legends, single line slots or chart annotations.
+    width, height = box.x2-box.x, box.y2-box.y
+    estimate = target*sum(.58 if c.isascii() else 1 for c in text)
+    if height < 1.85*target or estimate > width*(1.75 if height > 2.85*target else .98):
+        return
+    changed = False
+    for part in paragraph.pdf_paragraph_composition:
+        run = getattr(part,"pdf_same_style_unicode_characters",None)
+        face = getattr(run,"pdf_style",None)
+        if face and abs((face.font_size or 0)-size)<.15:
+            run.pdf_style = copy.copy(face)
+            run.pdf_style.font_size = target
+            changed = True
+    if changed:
+        paragraph.pdf_style = copy.copy(style)
+        paragraph.pdf_style.font_size = target
+
+
+def extend_prose_edges(page):
+    """Reconcile a continuous physical row with a slightly narrower text region."""
+    regions = [r for r in getattr(page, "page_layout", ()) if getattr(r, "box", None)]
+    lines = [r.box for r in regions if r.class_name=="fallback_line"]
+    real = [r for r in regions if r.class_name!="fallback_line"]
+    changed = 0
+    for area in real:
+        if area.class_name not in ("plain text", "paragraph", "text", "abandon"):
+            continue
+        b = area.box
+        width = b.x2-b.x
+        if width < 90:
+            continue
+        for line in lines:
+            height = line.y2-line.y
+            if (not 3<=height<=24 or not b.y<=(line.y+line.y2)/2<=b.y2
+                    or min(line.x2,b.x2)-max(line.x,b.x) < .42*width):
+                continue
+            left = max(0,b.x-line.x)
+            right = max(0,line.x2-b.x2)
+            if not left+right:
+                continue
+            if area.class_name=="abandon":
+                # A short inset detection may cover the middle of a single
+                # footnote. Never turn two adjacent columns into one row.
+                if (not left*right or b.y2-b.y>1.65*height or left+right>width
+                        or min(left,right) < height):
+                    continue
+            elif max(left,right)>min(2.4*height, .11*width):
+                continue
+            if any(other is not area and other.box.y < b.y2 and other.box.y2 > b.y
+                   and ((left and other.box.x< b.x and other.box.x2>line.x)
+                        or (right and other.box.x2>b.x2 and other.box.x<line.x2))
+                   for other in real):
+                continue
+            b.x,b.x2 = min(b.x,line.x),max(b.x2,line.x2)
+            changed += 1
+    return changed
 
 
 def expand_heading(page: Any, paragraph: Any, source_boxes: dict) -> None:
@@ -108,7 +180,7 @@ _NUMBERED_CAPTION = re.compile(r"^\s*(?:fig(?:ure)?\.?|table)\s*\d+[a-z]?\s*(?:[
 _BREAK_MARKS = {"-", "‐", "\u00ad"}
 
 
-def _join_edge_runs(parts):
+def _join_edge_runs(parts, *, number=False):
     """Keep the original styles, except for artificial boundaries inside a word."""
     def face(run):
         style = getattr(run, "pdf_style", None)
@@ -126,9 +198,9 @@ def _join_edge_runs(parts):
             b = getattr(runs[0], "pdf_same_style_characters", None)
             if (a and b and a.pdf_character and b.pdf_character
                     and face(a) and face(a) == face(b)
-                    and ((a.pdf_character[-1].char_unicode or "").isalpha()
+                    and (number or (a.pdf_character[-1].char_unicode or "").isalpha()
                          or a.pdf_character[-1].char_unicode in _BREAK_MARKS)
-                    and ((b.pdf_character[0].char_unicode or "").isalpha()
+                    and (number or (b.pdf_character[0].char_unicode or "").isalpha()
                          or b.pdf_character[0].char_unicode in _BREAK_MARKS
                          or b.pdf_character[0].char_unicode == ".")):
                 left = copy.copy(result[-1])
@@ -145,11 +217,57 @@ def _join_edge_runs(parts):
     return result
 
 
+def _join_numeric_parts(left, mark, right):
+    """Recover a number split by a layout edge through its decimal point."""
+    prose = {"text", "plain text", "paragraph", "paragraph_hybrid"}
+    if (left.layout_label not in prose or right.layout_label not in prose
+            or mark.layout_label not in prose | {"title", "fallback_line"}
+            or getattr(left, "layout_id", None) is None
+            or left.layout_id != getattr(right, "layout_id", None)
+            or not (left.unicode or "")[-1:].isdigit()
+            or not (right.unicode or "")[:1].isdigit()
+            or (mark.unicode == "," and not re.match(r"\d{3}(?!\d)", right.unicode))
+            or not left.xobj_id == mark.xobj_id == right.xobj_id):
+        return None
+    parts = (left, mark, right)
+    if (len(mark.pdf_paragraph_composition) != 1 or any(
+            getattr(p, "vertical", False) or not p.box or not p.pdf_paragraph_composition for p in parts)):
+        return None
+    runs = [getattr(p.pdf_paragraph_composition[i], "pdf_same_style_characters", None)
+            for p, i in zip(parts, (-1, 0, 0), strict=True)]
+    if any(not run or not run.pdf_character for run in runs) or len(runs[1].pdf_character) != 1:
+        return None
+    chars = (runs[0].pdf_character[-1], runs[1].pdf_character[0], runs[2].pdf_character[0])
+    em = getattr(runs[0].pdf_style, "font_size", 0) or 0
+    if (em <= 0 or any(not c.box for c in chars)
+            or "".join(c.char_unicode or "" for c in chars) != left.unicode[-1]+mark.unicode+right.unicode[0]
+            or any(abs(a.box.y-b.box.y) > .08*em or abs(a.box.x2-b.box.x) > .16*em
+                   for a, b in itertools.pairwise(chars))):
+        return None
+    joined = _join_edge_runs(parts, number=True)
+    if len(joined) != sum(len(p.pdf_paragraph_composition) for p in parts)-2:
+        return None
+    paragraph = copy.copy(left)
+    paragraph.unicode = "".join(p.unicode for p in parts)
+    paragraph.pdf_paragraph_composition = joined
+    paragraph.box = copy.copy(left.box)
+    paragraph.box.x = min(p.box.x for p in parts)
+    paragraph.box.y = min(p.box.y for p in parts)
+    paragraph.box.x2 = max(p.box.x2 for p in parts)
+    paragraph.box.y2 = max(p.box.y2 for p in parts)
+    return paragraph
+
+
 def join_detached_stops(page: Any) -> int:
-    """A narrow prose layout can strand its last full stop in a fallback line."""
+    """Rejoin isolated sentence stops and numeric separators before translation."""
     paragraphs = getattr(page, "pdf_paragraph", ()) or ()
     result = []
     for p in paragraphs:
+        if len(result) >= 2 and getattr(result[-1], "unicode", "") in (".", ","):
+            merged = _join_numeric_parts(result[-2], result[-1], p)
+            if merged:
+                result[-2:] = [merged]
+                continue
         left = result[-1] if result else None
         if (left is None or getattr(p, "layout_label", "") not in {"fallback_line", "plain text", "text"}
                 or getattr(p, "unicode", "") != "."
@@ -193,6 +311,14 @@ def join_caption_edges(page: Any) -> int:
     the same line. Never infer missing words from a page or document ID.
     """
     paragraphs = getattr(page, "pdf_paragraph", ()) or ()
+    # Some publishers place all numbered titles below a table. The detector
+    # calls them footnotes, which would otherwise skip the whole caption.
+    for p in paragraphs:
+        if getattr(p, "layout_label", "") in {"table_footnote", "table_footnotes"}:
+            mark = re.match(r"^\s*(Table|Algorithm|Fig(?:ure)?\.?)\s+\d{1,3}[.:]\s+[A-Za-z]",
+                            getattr(p, "unicode", "") or "", re.I)
+            if mark:
+                p.layout_label = "figure_caption" if mark[1].lower().startswith("fig") else "table_caption"
     if len(paragraphs) < 2:
         return 0
 
@@ -215,6 +341,39 @@ def join_caption_edges(page: Any) -> int:
         head = paragraphs[i]
         start = getattr(head, "unicode", "") or ""
         i += 1
+        if (getattr(head, "layout_label", "") in {"table_caption", "figure_caption"}
+                and _NUMBERED_CAPTION.match(start)):
+            # The detector can split the same centered caption at both
+            # column boundaries. The lead fragment already has the number.
+            parts = [head]
+            text = start
+            while i < len(paragraphs) and touches(parts[-1], paragraphs[i]):
+                nxt = paragraphs[i]
+                tail = getattr(nxt, "unicode", "") or ""
+                if (nxt.layout_label != head.layout_label or _NUMBERED_CAPTION.match(tail)
+                        or not re.search(r"[A-Za-z]$", text) or not re.match(r"[a-z]", tail)):
+                    break
+                prev = getattr(parts[-1].pdf_paragraph_composition[-1], "pdf_same_style_characters", None)
+                after = getattr(nxt.pdf_paragraph_composition[0], "pdf_same_style_characters", None)
+                if not (prev and after and prev.pdf_character and after.pdf_character):
+                    break
+                last, first = prev.pdf_character[-1], after.pdf_character[0]
+                em = prev.pdf_style.font_size
+                if (not em or not last.box or not first.box or last.render_order is None
+                        or first.render_order != last.render_order+1
+                        or not -.12*em <= first.box.x-last.box.x2 <= .38*em
+                        or abs(last.box.y-first.box.y) > .1*em):
+                    break
+                text += (" " if first.box.x-last.box.x2 > .14*em else "") + tail
+                parts.append(nxt)
+                i += 1
+            if len(parts) > 1:
+                head = copy.copy(head)
+                head.unicode = text
+                head.pdf_paragraph_composition = _join_edge_runs(parts)
+                head.box = _envelope([p.box for p in parts])
+            result.append(head)
+            continue
         if (i >= len(paragraphs) or not re.fullmatch(r"F(?:i(?:g\.?)?)?|T(?:a(?:b(?:l(?:e)?)?)?)?", start.strip(), re.I)
                 or not touches(head, paragraphs[i])):
             result.append(head)
@@ -247,6 +406,61 @@ def join_caption_edges(page: Any) -> int:
     return count
 
 
+def _balance_title(chars, source, size):
+    """Balance two already typeset lines without changing the baseline pair or glyph sizes."""
+    text = "".join(getattr(c,"char_unicode","") or "" for c in chars)
+    if (len(text) != len(chars) or len(chars) < 7
+            or not re.search(r"[\u3400-\u9fff]", text)):
+        return
+    upper = chars[0].box.y
+    wraps = [i for i,c in enumerate(chars) if upper-c.box.y > .7*size]
+    if not wraps:
+        return
+    boundary = wraps[0]
+    lower = chars[boundary].box.y
+    if (upper-lower < 1.05*size or upper-lower > 2*size
+            or any(abs(c.box.y-(upper if i<boundary else lower)) > .15*size for i,c in enumerate(chars))):
+        return
+    # Retain real advances and tracking; only the old line break has no
+    # horizontal distance. Use the last glyph's own width for that boundary.
+    advances = [c.box.x2-c.box.x if i+1 in (len(chars),boundary) else chars[i+1].box.x-c.box.x
+                for i,c in enumerate(chars)]
+    if any(not 0 < v < 2*size for v in advances):
+        return
+    span = source.x2-source.x
+    cut = boundary
+    if sum(advances[boundary:]) < .44*sum(advances[:boundary]):
+        choices = []
+        for i in range(2,len(text)-1):
+            a,b = text[i-1],text[i]
+            if (a in _OPEN or b in _CLOSE or a.isspace() or b.isspace()
+                    or not re.search(r"[\u3400-\u9fff]", a+b)):
+                continue
+            left,right = sum(advances[:i]),sum(advances[i:])
+            if max(left,right)>span or min(left,right)<.44*max(left,right):
+                continue
+            penalty = 0 if a in "，：的与和及" else 2*size
+            choices.append((abs(left-right)+penalty,i))
+        if choices:
+            cut = min(choices)[1]
+    shifts = []
+    for a,b,y in ((0,cut,upper),(cut,len(chars),lower)):
+        width = sum(advances[a:b-1])+chars[b-1].box.x2-chars[b-1].box.x
+        if width > span+.01 or max(c.box.y2-c.box.y for c in chars[a:b]) >= upper-lower:
+            return
+        x = (source.x+source.x2-width)*.5
+        for i in range(a,b):
+            c = chars[i]
+            shifts.append((c,x-c.box.x,y-c.box.y))
+            x += advances[i]
+    for c,dx,dy in shifts:
+        for box in {id(v):v for v in (c.box,_visible_box(c))}.values():
+            box.x += dx
+            box.x2 += dx
+            box.y += dy
+            box.y2 += dy
+
+
 def center_headline(page: Any, paragraph: Any, source: Any, source_text: str = "") -> None:
     """首页大标题和单行通栏题注沿用原中心，移动范围不超出原框。"""
     if not source:
@@ -274,6 +488,8 @@ def center_headline(page: Any, paragraph: Any, source: Any, source_text: str = "
     if not chars or any(not c or not c.box or getattr(c, "vertical", False) for c in chars):
         return
     if max(c.box.y for c in chars) - min(c.box.y for c in chars) > size * .25:
+        if headline:
+            _balance_title(chars,source,size)
         return
     left = min(c.box.x for c in chars)
     right = max(c.box.x2 for c in chars)
@@ -312,19 +528,340 @@ def detached_breaks(page: Any, source_text: dict[int, str],
     return found
 
 
+def _joined_letter(left, middle, right):
+    """Recover a descender assigned to a neighbouring detected region."""
+    if (not re.fullmatch("[a-z]", getattr(middle, "unicode", "") or "")
+            or getattr(left, "layout_id", None) is None
+            or left.layout_id != getattr(right, "layout_id", None)
+            or left.layout_id == getattr(middle, "layout_id", None)):
+        return None
+    parts = left, middle, right
+    if any(getattr(p, "layout_label", "") not in {"plain text", "text", "paragraph", "paragraph_hybrid"}
+           or not getattr(p, "pdf_paragraph_composition", None) or getattr(p, "vertical", False)
+           or p.xobj_id != left.xobj_id or not p.box for p in parts):
+        return None
+    a, m, b = [getattr(p.pdf_paragraph_composition[i], "pdf_same_style_characters", None)
+               for p, i in zip(parts, (-1,0,0))]
+    if (not all(t and t.pdf_character for t in (a,m,b)) or len(m.pdf_character) != 1
+            or len(middle.pdf_paragraph_composition) != 1):
+        return None
+    before, letter, after = a.pdf_character[-1], m.pdf_character[0], b.pdf_character[0]
+    size = getattr(m.pdf_style, "font_size", None)
+    order = getattr(letter, "render_order", None)
+    if (not size or order is None or not all(c.box for c in (before,letter,after))
+            or before.render_order != order-1 or after.render_order != order+1
+            or not (before.char_unicode or "").isalpha() or letter.char_unicode != middle.unicode
+            or max(abs(c.box.y-letter.box.y) for c in (before,after)) > .10*size
+            or abs(letter.box.x-before.box.x2) > .12*size):
+        return None
+    gap = after.box.x-letter.box.x2
+    if not -.10*size <= gap <= .48*size:
+        return None
+    runs = _join_edge_runs(parts)
+    if len(runs) != sum(len(p.pdf_paragraph_composition) for p in parts)-2:
+        return None
+    joined = copy.copy(left)
+    joined.pdf_paragraph_composition = runs
+    space = " " if gap > .14*size and after.char_unicode.isalpha() else ""
+    joined.unicode = left.unicode + middle.unicode + space + right.unicode
+    joined.box = _envelope([p.box for p in parts])
+    return joined
+
+
+def _title_edge(left, right):
+    prefix = getattr(left, "layout_label", "") == "fallback_line"
+    title, fragment = (right,left) if prefix else (left,right)
+    value = getattr(fragment, "unicode", "") or ""
+    acronym = (prefix and getattr(title, "layout_label", "") == "title"
+               and re.fullmatch(r"[A-Z][A-Za-z0-9-]{1,14}:", value))
+    section = (prefix and getattr(title, "layout_label", "") in {"title", "section_title"}
+               and re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){1,3}", value)
+               and re.match(r"^\.\s*[A-Z]", title.unicode or ""))
+    tail = (not prefix and getattr(title, "layout_label", "") in {"title", "section_title"}
+            and re.fullmatch(r"[a-z]{1,3}\s+[A-Za-z]{2,14}", value))
+    stamp = getattr(title,"layout_label","") == "abandon" and re.match(
+        r"^(?:Published by|Proceedings of)\b",getattr(title,"unicode","") or "",re.I)
+    if ((not stamp and getattr(title, "layout_label", "") not in {"title", "section_title", "figure_caption", "table_caption"})
+            or getattr(fragment, "layout_label", "") != "fallback_line"
+            or not (acronym or section or tail) and not re.fullmatch("[A-Z]" if prefix else "[a-z]{1,3}[∗*†‡]?", value)
+            or not section and not re.search("^[A-Z][a-zA-Z]" if acronym else "^[a-z]{3}" if prefix else "[a-zA-Z]{3}$",
+                             getattr(title,"unicode","") or "")
+            or title.xobj_id != fragment.xobj_id or not title.pdf_paragraph_composition
+            or not fragment.pdf_paragraph_composition or not title.box or not fragment.box):
+        return None
+    a = left.pdf_paragraph_composition[-1].pdf_same_style_characters
+    b = right.pdf_paragraph_composition[0].pdf_same_style_characters
+    if not (a and b and a.pdf_character and b.pdf_character):
+        return None
+    last, first = a.pdf_character[-1], b.pdf_character[0]
+    size = getattr(a.pdf_style, "font_size", None)
+    if (not size or not last.box or not first.box or last.render_order is None
+            or first.render_order != last.render_order+1
+            or not -.1*size <= first.box.x-last.box.x2 <= (.5 if acronym else .1)*size
+            or abs(last.box.y-first.box.y) > .1*size):
+        return None
+    runs = _join_edge_runs((left, right), number=bool(acronym or section))
+    if len(runs) != len(left.pdf_paragraph_composition)+len(right.pdf_paragraph_composition)-1:
+        return None
+    merged = copy.copy(title)
+    merged.unicode = left.unicode + (" " if acronym else "") + right.unicode
+    merged.box = _envelope([left.box,right.box])
+    merged.pdf_paragraph_composition = runs
+    return merged
+
+
+_EXAMPLE_LABEL = re.compile(
+    r"(?:Candidate|Reference|Input|Output|Query|Expected output)\s*\d{0,2}\s*:", re.I)
+
+
+def split_labeled_examples(page: Any) -> set[int]:
+    """Keep fixed-width example values, translate labels and the surrounding prose."""
+    mono = {f.font_id for f in getattr(page, "pdf_font", ()) or ()
+            if getattr(f, "monospace", False) or
+            re.search(r"cmtt\d+|courier|mono|consolas|inconsolata", getattr(f, "name", "") or "", re.I)}
+    if not mono:
+        return set()
+    from babeldoc.format.pdf.document_il.utils.layout_helper import (
+        get_paragraph_bounding_box, get_paragraph_unicode,
+    )
+    fixed = set()
+    result = []
+    for paragraph in page.pdf_paragraph:
+        runs = paragraph.pdf_paragraph_composition
+        if (len(runs) < 2 or paragraph.vertical
+                or not _EXAMPLE_LABEL.match((paragraph.unicode or "").strip())):
+            result.append(paragraph)
+            continue
+        stop = 0
+        while stop+1 < len(runs):
+            label, value = (r.pdf_same_style_characters for r in runs[stop:stop+2])
+            if not label or not value or not label.pdf_character or not value.pdf_character:
+                break
+            text = "".join(c.char_unicode or "" for c in label.pdf_character).strip()
+            if (not _EXAMPLE_LABEL.fullmatch(text) or not value.pdf_style or not label.pdf_style
+                    or value.pdf_style.font_id not in mono or label.pdf_style.font_id in mono):
+                break
+            stop += 2
+        if not stop:
+            result.append(paragraph)
+            continue
+        rows = [[run] for run in runs[:stop]]
+        if stop < len(runs):
+            rows.append(runs[stop:])
+        pieces = []
+        for n, parts in enumerate(rows):
+            p = copy.copy(paragraph)
+            p.pdf_paragraph_composition = parts
+            p.box = get_paragraph_bounding_box(p)
+            p.unicode = get_paragraph_unicode(p).strip()
+            role = parts[0].pdf_same_style_characters
+            if not role or not role.pdf_character or not p.box or not p.unicode:
+                break
+            p.pdf_style = role.pdf_style
+            p.render_order = role.pdf_character[0].render_order
+            p.first_line_indent = False
+            if p.debug_id:
+                p.debug_id = f"{p.debug_id}-part{n}"
+            if n < stop and n % 2 == 0:
+                p.layout_label = "title"
+            pieces.append(p)
+        if len(pieces) != len(rows):
+            result.append(paragraph)
+            continue
+        fixed.update(id(p) for p in pieces[1:stop:2])
+        result.extend(pieces)
+    if fixed:
+        page.pdf_paragraph[:] = result
+    return fixed
+
+
+def _note_start(marker, following, em):
+    """Require a raised, small number directly before a regular baseline."""
+    note = getattr(marker, "pdf_formula", None)
+    run = getattr(following, "pdf_same_style_characters", None)
+    if not note or not run or not note.pdf_character or not run.pdf_character:
+        return None
+    digits = "".join(c.char_unicode or "" for c in note.pdf_character)
+    if not re.fullmatch(r"[1-9]\d{0,2}", digits):
+        return None
+    first, last = note.pdf_character[0], note.pdf_character[-1]
+    text = run.pdf_character[0]
+    size = getattr(first.pdf_style, "font_size", None)
+    if (not size or not .36*em <= size <= .83*em or not first.box or not text.box or not last.box
+            or not first.xobj_id == last.xobj_id == text.xobj_id
+            or not -.2*em <= text.box.x-last.box.x2 <= .8*em
+            or not .16*em <= first.box.y-text.box.y <= .8*em):
+        return None
+    return int(digits), first.box.x, first.box.y
+
+
+def _footnote_rows(paragraph, floor, height):
+    """Split only a sequence of numbered footnotes, leaving inline numbers intact."""
+    if (getattr(paragraph, "layout_label", "") not in {"abandon", "note", "footnote", "plain text"}
+            or getattr(paragraph, "vertical", False) or not getattr(paragraph, "box", None)
+            or paragraph.box.y2 > floor + height*.25):
+        return
+    em = getattr(getattr(paragraph, "pdf_style", None), "font_size", None)
+    runs = getattr(paragraph, "pdf_paragraph_composition", ()) or ()
+    if not em or not 5 <= em <= 11 or len(runs) < 4:
+        return
+    prev = _note_start(runs[0], runs[1], em)
+    if not prev:
+        return
+    starts = [0]
+    for i in range(2, len(runs)-1):
+        marker = _note_start(runs[i], runs[i+1], em)
+        if (marker and marker[0] == prev[0]+1 and abs(marker[1]-prev[1]) <= .9*em
+                and prev[2]-marker[2] >= .8*em):
+            starts.append(i)
+            prev = marker
+    if len(starts) == 1:
+        return
+    from babeldoc.format.pdf.document_il.utils.layout_helper import (
+        get_paragraph_bounding_box, get_paragraph_unicode,
+    )
+
+    pieces = []
+    for i, (start, stop) in enumerate(zip(starts, [*starts[1:], len(runs)])):
+        # The writer sorts all glyphs by (paragraph order, character order).
+        # Reusing the parent's order would interleave text from separate
+        # footnotes even when the rendered lines look perfectly separated.
+        order = runs[start].pdf_formula.pdf_character[0].render_order
+        if order is None or (pieces and order <= pieces[-1].render_order):
+            return
+        note = copy.copy(paragraph)
+        note.render_order = order
+        note.pdf_paragraph_composition = runs[start:stop]
+        note.box = get_paragraph_bounding_box(note)
+        if not note.box or (pieces and note.box.y2 > pieces[-1].box.y + .45*em):
+            return
+        note.unicode = get_paragraph_unicode(note)
+        note.first_line_indent = False
+        if i and note.debug_id:
+            note.debug_id = f"{note.debug_id}-note{i}"
+        pieces.append(note)
+    return pieces
+
+
+def separate_caption_folios(pages):
+    """Recover a running folio drawn over a long, full-width caption."""
+    support = defaultdict(list)
+    candidates = []
+    for page in pages:
+        crop = getattr(getattr(page,"cropbox",None),"box",None)
+        number = getattr(page,"page_number",None)
+        if not crop or number is None:
+            continue
+        w,h = crop.x2-crop.x, crop.y2-crop.y
+        for p in getattr(page,"pdf_paragraph",()):
+            b = getattr(p,"box",None)
+            if not b or b.y > crop.y+.12*h:
+                continue
+            value = (getattr(p,"unicode","") or "").strip()
+            if (re.fullmatch(r"\d{1,6}",value) and b.y2<crop.y+.12*h
+                    and abs(b.x+b.x2-crop.x-crop.x2)<.06*w
+                    and getattr(p,"layout_label","") in {"abandon","footer","page_number"}):
+                support[int(value)-number].append((number,b))
+            elif (b.x2-b.x > .55*w and getattr(p,"layout_label","") in
+                  {"figure_caption","table_caption","caption"}):
+                candidates.append((page,p,crop))
+    if not support or not candidates:
+        return 0
+    from babeldoc.format.pdf.document_il.utils.layout_helper import get_paragraph_unicode
+
+    separated = 0
+    for page,p,crop in candidates:
+        parts = p.pdf_paragraph_composition
+        for i in range(1,len(parts)-1):
+            expr = parts[i].pdf_formula
+            if not expr or expr.pdf_curve or expr.pdf_form or not expr.box:
+                continue
+            marks = expr.pdf_character
+            value = "".join(c.char_unicode or "" for c in marks)
+            if not re.fullmatch(r"\d{1,6}",value):
+                continue
+            peers = support.get(int(value)-page.page_number,())
+            b = expr.box
+            if len({n for n,r in peers if abs(r.y2-b.y2)<2 and abs(r.x+r.x2-b.x-b.x2)<5}) < 2:
+                continue
+            left = parts[i-1].pdf_same_style_characters
+            right = parts[i+1].pdf_same_style_characters
+            if not (left and right and left.box and right.box and right.pdf_character):
+                continue
+            # The page number interrupts a line wrap in reading order, but
+            # was painted *after* the next line. Do not pull out inline values.
+            if (left.box.x2 <= b.x2 or right.box.x >= b.x or right.box.y2 >= b.y2
+                    or any(not c.box or c.render_order is None or c.xobj_id not in (-1,0) for c in marks)
+                    or (right.pdf_character[0].render_order or 0) >= marks[0].render_order):
+                continue
+            top = max(c.box.y2 for c in marks)
+            dy = p.box.y - max(2.,(b.y2-b.y)*.4) - top
+            region = copy.copy(b)
+            region.y,region.y2 = min(c.box.y for c in marks)+dy,top+dy
+            if (dy>=0 or region.y < crop.y+3 or any(
+                    q is not p and getattr(q,"box",None) and _overlaps(region,q.box)
+                    for q in [*page.pdf_paragraph,*page.pdf_character])):
+                continue
+            parts.pop(i)
+            p.unicode = get_paragraph_unicode(p)
+            for c in marks:
+                c.box = copy.copy(c.box)
+                c.box.y += dy
+                c.box.y2 += dy
+                if c.visual_bbox and c.visual_bbox.box:
+                    c.visual_bbox = copy.deepcopy(c.visual_bbox)
+                    c.visual_bbox.box.y += dy
+                    c.visual_bbox.box.y2 += dy
+                page.pdf_character.append(c)
+            separated += 1
+            break
+    return separated
+
+
+def split_numbered_notes(page: Any) -> int:
+    """Preserve the real line breaks before translation and link mapping."""
+    crop = getattr(getattr(page, "cropbox", None), "box", None)
+    parts = getattr(page, "pdf_paragraph", None)
+    if not crop or not parts:
+        return 0
+    result = []
+    for p in parts:
+        result.extend(_footnote_rows(p, crop.y, crop.y2-crop.y) or [p])
+    count = len(result) - len(parts)
+    if count:
+        parts[:] = result
+    return count
+
+
 def join_detached_words(page: Any) -> int:
     """Send both halves of a wrapped word together, retaining all original glyphs."""
     parts = getattr(page, "pdf_paragraph", ()) or ()
-    if len(parts) < 3:
+    if len(parts) < 2:
         return 0
+    merged_parts = []
+    count = 0
+    for p in parts:
+        if merged_parts:
+            completed = _title_edge(merged_parts[-1], p)
+            if completed is not None:
+                merged_parts[-1] = completed
+                count += 1
+                continue
+        merged_parts.append(p)
+        if len(merged_parts) >= 3:
+            result = _joined_letter(*merged_parts[-3:])
+            if result is not None:
+                merged_parts[-3:] = [result]
+                count += 1
+    if count:
+        parts[:] = merged_parts
     source = {id(p): (getattr(p, "unicode", None) or "") for p in parts}
     candidates = detached_breaks(page, source, set(source))
     if not candidates:
-        return 0
+        return count
     # Check each boundary against its original neighbours. The paragraph on
     # either side may itself end in a second discretionary line break.
     result = []
-    count = 0
     skip = False
     for i, mark in enumerate(parts):
         if skip:
@@ -357,15 +894,144 @@ def join_detached_words(page: Any) -> int:
     return count
 
 
-def vector_separators(page: Any, snapshots: dict, paragraphs: list[Any]) -> dict[int, int]:
-    """部分 PDF 用独立描边表示词内下划线，译文重排后旧分隔线不能留在原笔位。"""
+def _word_underline(chars, index, rule):
+    """A short underline drawn immediately before its word is not a separator."""
+    first = chars[index]
+    size = getattr(first.pdf_style, "font_size", None)
+    line = rule.box
+    if (not size or not first.box or not 1.0*size < line.x2-line.x < 7*size
+            or abs(line.x-first.box.x) > .1*size
+            or not .08*size <= first.box.y-line.y <= .35*size):
+        return False
+    for j in range(index, min(index+22, len(chars))):
+        c = chars[j]
+        if (c is None or not (c.char_unicode or "").isalpha() or not c.box
+                or c.xobj_id != rule.xobj_id or c.render_order != first.render_order+j-index
+                or abs(c.box.y-first.box.y) > .12*size):
+            break
+        if abs(c.box.x2-line.x2) < .1*size:
+            return j-index >= 2 and (j+1 == len(chars) or not (chars[j+1].char_unicode or "").isalpha())
+    return False
+
+
+def _trailing_underline(chars, index, rule):
+    """Some producers paint the underline with a one-pixel image after the word."""
+    last = chars[index]
+    size = getattr(last.pdf_style, "font_size", None)
+    box = rule.box
+    if (not size or not last.box or box.y2-box.y > .09*size or box.x2-box.x > 8*size
+            or abs(box.x2-last.box.x2) > .06*size or not .08*size <= last.box.y-box.y2 <= .37*size):
+        return False
+    for i in range(index, max(-1, index-24), -1):
+        c = chars[i]
+        if (not c or not c.box or c.xobj_id != rule.xobj_id or abs(c.box.y-last.box.y) > .1*size
+                or c.render_order != last.render_order-(index-i)
+                or not re.fullmatch(r"[a-zA-Z]", c.char_unicode or "")):
+            return False
+        if abs(c.box.x-box.x) < .06*size:
+            return True
+    return False
+
+
+def _identifier_join(left, right, barrier, paragraph, size):
+    """Recognize a missing underscore from the source font and pen positions."""
+    if (not left.char_unicode.isupper() or not right.char_unicode.isupper()
+            or not getattr(left.pdf_style, "font_id", None)
+            or left.pdf_style.font_id != right.pdf_style.font_id
+            or not .30*size <= barrier.x2-barrier.x <= .72*size
+            or not .10*size < left.box.y-barrier.y < .32*size
+            or abs(barrier.x-left.box.x2) > .12*size):
+        return False
+    if abs(left.box.y-right.box.y) < .08*size:
+        return abs(right.box.x-barrier.x2) <= .12*size
+    # TeX can place an underscore at the end of a line.
+    area = getattr(paragraph, "box", None)
+    return bool(area and .86*size < left.box.y-right.box.y < 1.7*size
+                and abs(barrier.x2-area.x2)<size and abs(right.box.x-area.x)<size)
+
+
+def _restore_identifier(paragraph, chars, index, *, numbered=False, evidence=None):
+    """Only replace a gap inside an identifier proven on the printed page."""
+    split = index
+    while split and (chars[split-1].char_unicode or "").isspace():
+        split -= 1
+    left, right = split, index
+    token_char = r"[a-zA-Z0-9]" if numbered else r"[A-Z0-9]"
+    def new_word(position):
+        a, b = chars[position-1], chars[position]
+        return (numbered and a.box and b.box and b.pdf_style.font_size and
+                (b.box.x-a.box.x2 > .15*b.pdf_style.font_size or
+                 abs(b.box.y-a.box.y) > .2*b.pdf_style.font_size))
+
+    while left and re.fullmatch(token_char, chars[left-1].char_unicode or ""):
+        if left != split and new_word(left):
+            break
+        left -= 1
+    while right < len(chars) and re.fullmatch(token_char, chars[right].char_unicode or ""):
+        if right != index and new_word(right):
+            break
+        right += 1
+    a = "".join(c.char_unicode for c in chars[left:split])
+    b = "".join(c.char_unicode for c in chars[index:right])
+    if numbered:
+        if not re.fullmatch(r"[A-Za-z]{2,20}\d{1,3}", a) or not re.fullmatch(r"[A-Za-z]|\d{1,3}", b):
+            return False
+        if evidence is not None:
+            evidence.setdefault(id(paragraph), []).append((a,b))
+            return True
+    elif min(len(a),len(b)) < 2:
+        return False
+    space = r"[ \t_]*" if numbered else r"[ \t]+"
+    gap = re.compile(r"(?<!"+token_char+")"+a+space+r"(?="+b+"(?!"+token_char+"))")
+    changed = False
+    for part in getattr(paragraph, "pdf_paragraph_composition", ()):
+        run = getattr(part, "pdf_same_style_unicode_characters", None)
+        if run and run.unicode:
+            run.unicode, count = gap.subn(a+"_", run.unicode)
+            changed |= count > 0
+    if changed:
+        paragraph.unicode = gap.sub(a+"_", paragraph.unicode)
+    return changed
+
+
+def drawn_identifiers(page):
+    """Find layer names with an actual underscore stroke before sending text."""
+    evidence = {}
+    if getattr(page, "pdf_curve", None):
+        paragraphs = getattr(page, "pdf_paragraph", ()) or ()
+        snapshots = {id(p): (p, None, p.pdf_paragraph_composition) for p in paragraphs}
+        vector_separators(page, snapshots, paragraphs, evidence=evidence)
+    return evidence
+
+
+def prepare_identifiers(text, evidence):
+    """Only change the text sent to the translator. Keep the source IL intact."""
+    for (a,b), count in Counter(evidence).items():
+        pattern = re.compile(a+r"[ \t_]*"+b)
+        if len(pattern.findall(text)) != count:
+            continue
+        def token(m):
+            left = m.start() and text[m.start()-1].isalpha()
+            right = m.end() < len(text) and text[m.end()].isalpha()
+            return (" " if left else "") + a+"_"+b + (" " if right else "")
+        text = pattern.sub(token, text)
+    return text
+
+
+def vector_separators(page: Any, snapshots: dict, paragraphs: list[Any], *, evidence=None) -> dict[int, int]:
+    """只在正文已译出时移除源词下方的独立装饰线及词内分隔线。"""
     rules = {}
     for curve in getattr(page, "pdf_curve", ()) or ():
         b = curve.box
-        if (b and b.y == b.y2 and 0 < b.x2 - b.x < 8 and curve.stroke_path
+        if (b and b.y == b.y2 and 0 < b.x2 - b.x < 80 and curve.stroke_path
                 and not curve.fill_background and curve.render_order is not None
                 and len(curve.pdf_path) == 2 and [v.op for v in curve.pdf_path] == ["m", "l"]):
             rules[curve.xobj_id, curve.render_order] = curve
+    for form in getattr(page, "pdf_form", ()) or ():
+        b = form.box
+        if (getattr(form,"form_type","") == "image" and b and 0 < b.y2-b.y < 1.4
+                and 0 < b.x2-b.x < 80 and form.render_order is not None):
+            rules[form.xobj_id, form.render_order] = form
     if not rules:
         return {}
     found = {}
@@ -380,21 +1046,49 @@ def vector_separators(page: Any, snapshots: dict, paragraphs: list[Any]) -> dict
                 continue
             owner = part.pdf_same_style_characters or part.pdf_line
             chars = owner.pdf_character if owner else [part.pdf_character]
-            for ch in chars:
+            for index, ch in enumerate(chars):
                 if ch is None or not (ch.char_unicode or "").strip():
                     continue
+                if ch.render_order and evidence is None:
+                    line = rules.get((ch.xobj_id, ch.render_order-1))
+                    if line and getattr(line, "form_type", "") != "image" and _word_underline(chars, index, line):
+                        found[id(line)] = id(p)
+                    # Emphasis on the initial of a word is commonly painted
+                    # directly after that one glyph. Do not leave a dash in
+                    # the vacated space after translating the line.
+                    after = rules.get((ch.xobj_id, ch.render_order+1))
+                    if after and _trailing_underline(chars, index, after):
+                        found[id(after)] = id(p)
                 left, preceding = preceding, ch
                 if not (left and ch.render_order and left.render_order == ch.render_order - 2
                         and left.xobj_id == ch.xobj_id and ch.box and left.box and ch.pdf_style
-                        and re.fullmatch(r"[A-Za-z]", left.char_unicode or "")
-                        and re.fullmatch(r"[A-Za-z]", ch.char_unicode)):
+                        and re.fullmatch(r"[A-Za-z0-9]", left.char_unicode or "")
+                        and re.fullmatch(r"[A-Za-z0-9]", ch.char_unicode)):
                     continue
                 rule = rules.get((ch.xobj_id, ch.render_order - 1))
                 size = ch.pdf_style.font_size
-                if not rule or not size:
+                if not rule or not size or getattr(rule, "form_type", "") == "image":
                     continue
                 b = rule.box
-                if (0.1 * size < b.x2 - b.x < 0.55 * size
+                if left.char_unicode.isdigit() or ch.char_unicode.isdigit():
+                    # TeX can draw an underscore as a short rule between
+                    # layer-number and suffix instead of encoding a glyph.
+                    if (left.char_unicode.isdigit() and getattr(left.pdf_style, "font_id", None)
+                            and left.pdf_style.font_id == ch.pdf_style.font_id
+                            and .24*size <= b.x2-b.x <= .5*size
+                            and max(abs(left.box.y-b.y), abs(ch.box.y-b.y)) < .075*size
+                            and -.05*size < b.x-left.box.x2 < .12*size
+                            and -.05*size < ch.box.x-b.x2 < .23*size
+                            and _restore_identifier(p, chars, index, numbered=True, evidence=evidence)):
+                        found[id(rule)] = id(p)
+                    continue
+                if evidence is not None:
+                    continue
+                if _identifier_join(left, ch, b, p, size):
+                    found[id(rule)] = id(p)
+                    _restore_identifier(p, chars, index)
+                    continue
+                if (0.1 * size < b.x2 - b.x < min(8, 0.55 * size)
                         and abs(ch.box.y - b.y) < 0.08 * size
                         and abs(left.box.y - b.y) < 0.08 * size
                         and abs(ch.box.x - b.x2) < 0.09 * size
@@ -432,6 +1126,9 @@ def _break_costs(text: str, units: list[Any]) -> list[int]:
     for token in _TOKEN.finditer(text):
         for i in range(token.start() + 1, token.end()):
             costs[i] = 1 if text[i-1] in _SEPARATORS else 3
+    for value in re.finditer(r"(?:\d+(?:\.\d+)?\s*个?百分点|(?:\d{1,3}|\ufffc)(?:,\d{3})+(?!\d))", text):
+        for i in range(value.start()+1, value.end()):
+            costs[i] = max(3, costs[i])
     for citation in _CITATION.finditer(text):
         if not all(_author_year_entry(item) for item in re.split(r"[;；]", citation[1])):
             continue
@@ -439,6 +1136,24 @@ def _break_costs(text: str, units: list[Any]) -> list[int]:
             previous = text[i-1]
             cost = 1 if previous in ";；" else 2 if previous.isspace() or previous in ",，、" else 3
             costs[i] = max(costs[i], cost)
+    # Some embedded fonts put the last digits of 90,000+ into one formula.
+    for match in re.finditer(r"\d[.,，](?=\ufffc)", text):
+        right = getattr(units[match.end()], "formular", None)
+        tail = "".join(c.char_unicode or "" for c in getattr(right, "pdf_character", ()))
+        if re.fullmatch(r"\d{1,6}(?:[%+％σ×]|[A-Za-zμ]{1,3})?", tail.strip()):
+            costs[match.end()] = 4
+    # A short inline expression may be split into a variable, its arguments
+    # and a second formula containing only "= value". Prefer a break before
+    # the entire expression. Keep a soft boundary for very narrow columns.
+    for match in re.finditer(r"\ufffc(?:\s*[（(][^()（）\ufffc\n]{1,24}[）)])?\s*(?=\ufffc)", text):
+        right = getattr(units[match.end()], "formular", None)
+        chars = getattr(right, "pdf_character", ())
+        if not chars or len(chars) > 14:
+            continue
+        value = "".join(c.char_unicode or "" for c in chars).strip()
+        if re.match(r"^[=<>≈≤≥]\s*[-+−]?\d", value):
+            for i in range(match.start()+1,match.end()+1):
+                costs[i] = max(costs[i], 2)
     # 右标点不得单独换行。开标点及跟随的空格与下一字同行。
     after_open = False
     for i in range(1, len(text)):
@@ -448,6 +1163,14 @@ def _break_costs(text: str, units: list[Any]) -> list[int]:
         )
         if char in _CLOSE or after_open:
             costs[i] = 4
+        if char in _CLOSE:
+            # A style boundary after a linked label can introduce a space.
+            # Breaking before it would skip the gap at the next line's start
+            # and leave punctuation as the first visible character.
+            j = i
+            while j > 1 and units[j-1].is_space:
+                j -= 1
+                costs[j] = 4
     return costs
 
 
@@ -465,12 +1188,34 @@ class _Extent(NamedTuple):
 def _extent(unit: Any) -> _Extent:
     # 含上下标的公式可能有负偏移，测量和落笔必须用同一变换。
     if unit.formular:
-        box = unit.relocate(0, 0, 1.0).box
-        return _Extent(box.x, box.y, box.x2, box.y2)
+        moved = unit.relocate(0, 0, 1.0)
+        box = moved.box
+        left, right = box.x, box.x2
+        # A subset math font can report a 1 pt ink box for a full-size
+        # variable. Keep its actual advance without moving the formula ink.
+        for c in getattr(getattr(moved, "formular", None), "pdf_character", ()):
+            if not (c.char_unicode or "").isalnum():
+                continue
+            ink = _visible_box(c)
+            width = c.box.x2-c.box.x
+            em = getattr(c.pdf_style, "font_size", None)
+            if (em and .22*em <= width <= 1.6*em and ink.x2-ink.x < .5*width
+                    and ink.y2-ink.y < .4*em):
+                left = min(left, c.box.x)
+                right = max(right, c.box.x2)
+        return _Extent(left, box.y, right, box.y2)
     return _Extent(0, 0, unit.width, unit.height)
 
 
 def _mixed_gap(left: Any, right: Any, size: float) -> float:
+    # Superscript note markers and a following year can collapse to one
+    # number in the PDF text layer. Keep a real gap at this boundary only.
+    if left.formular and not right.formular and (right.try_get_unicode() or "").isdigit():
+        marks = getattr(left.formular, "pdf_character", ())
+        if (1 <= len(marks) <= 2 and (getattr(left.formular, "y_offset", 0) or 0) > .18*size
+                and all((c.char_unicode or "").isdigit() and 0 < (c.pdf_style.font_size or 0) < .9*size
+                        for c in marks)):
+            return .28*size
     if (left.is_space or right.is_space or left.formular or right.formular
             or left.is_cjk_char == right.is_cjk_char
             or left.mixed_character_blacklist or right.mixed_character_blacklist
@@ -527,7 +1272,7 @@ def _ink_right(unit: Any) -> float:
 
 
 def layout_body(units: list[Any], box: Any, paragraph: Any,
-                line_spacing: float = 1.5) -> tuple[list[Any], bool]:
+                line_spacing: float = 1.5, scale: float = 1.0) -> tuple[list[Any], bool]:
     """按实测字宽断行，不改动排版器实例，也不复制每个字符后的整段后缀。
 
     有可用断点时，同一优先级取最靠右者。仅在整栏仍放不下长串时才
@@ -553,7 +1298,9 @@ def layout_body(units: list[Any], box: Any, paragraph: Any,
         if extents[i].left < 0 and units[i].formular and text[i-1] in "，。；：、":
             bearing = units[i-1].width - _ink_right(units[i-1]) - .1*size
             gaps[i] -= min(-extents[i].left, max(0, bearing))
-    width = box.x2 - box.x
+    # Break in source units. Relocate once so formula offsets and rules
+    # are transformed by the same factor as ordinary glyphs.
+    width = (box.x2 - box.x) / scale
     # 若整个作者年组超过一行，分号即可断开，仍尽量完整保留每一条。
     for note in _CITATION.finditer(text):
         end = note.end()
@@ -618,12 +1365,12 @@ def layout_body(units: list[Any], box: Any, paragraph: Any,
             continue
         end = start + len(positions)
         line = extents[start:end]
-        baseline = ceiling - max(x.top for x in line)
+        baseline = ceiling - max(x.top for x in line) * scale
         if previous_y is not None:
-            baseline = min(baseline, previous_y - size * line_spacing)
+            baseline = min(baseline, previous_y - size * line_spacing * scale)
         for index, offset in enumerate(positions, start):
-            placed.append(units[index].relocate(box.x + offset, baseline, 1.0))
-        ceiling = baseline + min(x.bottom for x in line) - size * (line_spacing - 1)
+            placed.append(units[index].relocate(box.x + offset * scale, baseline, scale))
+        ceiling = baseline + (min(x.bottom for x in line) - size * (line_spacing - 1)) * scale
         previous_y = baseline
         start = end
         indent = 0
@@ -736,6 +1483,30 @@ def repeated_text_backgrounds(pages: list[Any], source: Any) -> set[int]:
 def _overlaps(a: Any, b: Any) -> bool:
     return min(a.x2, b.x2) > max(a.x, b.x) and min(a.y2, b.y2) > max(a.y, b.y)
 
+
+def _first_overlap(ink, obstacles):
+    """Discard remote obstacles once per paragraph, then test exact glyph boxes."""
+    if not ink or not obstacles:
+        return None
+    left = min(b.x for b in ink)
+    right = max(b.x2 for b in ink)
+    bottom = min(b.y for b in ink)
+    top = max(b.y2 for b in ink)
+    close = [b for b in obstacles if b.y2 > bottom and b.y < top and b.x2 > left and b.x < right]
+    if not close:
+        return None
+    return next(((b, obj) for b in ink for obj in close if _overlaps(b, obj)), None)
+
+
+def _single_flow(boxes, width):
+    """Wide paragraphs can share space on single-column pages, not across adjacent columns."""
+    if not any(b.x2-b.x > .65*width for b in boxes):
+        return False
+    narrow = [b for b in boxes if .14*width <= b.x2-b.x <= .55*width]
+    return not any(a.x2 <= b.x and min(a.y2,b.y2) > max(a.y,b.y)
+                   for a in narrow for b in narrow)
+
+
 def _contained(box: Any, area: Any) -> bool:
     return (box is not None and box.x >= area.x - 2 and box.x2 <= area.x2 + 2
             and box.y >= area.y - 2 and box.y2 <= area.y2 + 2)
@@ -844,11 +1615,75 @@ def body_expected_unit_count(paragraph: Any) -> int:
                 expected_units += len(getattr(owner, "pdf_character", ()) or ())
     return expected_units
 
+
+def _prose_panels(page, bodies, source_boxes):
+    """Find compact highlights and larger bordered panels containing prose."""
+    fills = [c.box for c in getattr(page, "pdf_curve", ()) if getattr(c, "fill_background", False)
+             and c.box and c.box.x2-c.box.x >= 80 and c.box.y2-c.box.y >= 12]
+    if not fills:
+        return {}
+    height = page.cropbox.box.y2 - page.cropbox.box.y
+    text = [p for p, _ in bodies if p.layout_label in
+            {"plain text", "text", "paragraph", "paragraph_hybrid"} and p.pdf_style.font_size]
+    enclosed = {}
+    for frame in sorted(fills, key=lambda f:(f.x2-f.x)*(f.y2-f.y)):
+        h = frame.y2-frame.y
+        if h > height*.88:
+            continue
+        inside = [p for p in text if id(p) not in enclosed
+                  and frame.x-.5 <= (box := source_boxes[id(p)]).x <= frame.x + 3.5*p.pdf_style.font_size
+                  and box.x2 <= frame.x2+.5 and frame.y-.5 <= box.y and box.y2 <= frame.y2+.5]
+        if not inside:
+            continue
+        # A long list can contain many short lines. Require closely matching
+        # outer and inner fills, plus several fully enclosed paragraphs.
+        similar = [f for f in fills if max(abs(getattr(f,k)-getattr(frame,k))
+                                           for k in ("x","x2","y","y2")) < 2]
+        multi = len(inside)>=2 and len(similar)>=2 and any(
+            source_boxes[id(p)].x2-source_boxes[id(p)].x > .58*(frame.x2-frame.x) for p in inside)
+        group = (frozenset(id(f) for f in similar), frame)
+        for p in inside:
+            box = source_boxes[id(p)]
+            size = p.pdf_style.font_size
+            if multi or (1.5*size <= h <= 18*size and box.x <= frame.x+size
+                         and box.x2-box.x > .68*(frame.x2-frame.x)):
+                enclosed[id(p)] = group
+    return enclosed
+
+
+def _folio_bands(paragraphs, source_boxes, bounds, repeated):
+    """Reserve a centered running page number before the bilingual column shift."""
+    x0, y0, x1, y1 = bounds
+    width, height = x1-x0, y1-y0
+    bands = []
+    for p in paragraphs:
+        if (id(p) not in repeated and getattr(p, "layout_label", "") not in
+                {"abandon","header","footer","page_number"}):
+            continue
+        box = source_boxes.get(id(p))
+        if (box is None or box.x2-box.x > .2*width or not 0 < box.y2-box.y <= .035*height
+                or abs((box.x+box.x2-x0-x1)/2) > .04*width
+                or not re.fullmatch(r"(?:page\s*)?\d{1,6}(?:\s*(?:of|/)\s*\d{1,6})?",
+                                    (p.unicode or "").strip(),re.I)):
+            continue
+        band = copy.copy(box)
+        band.x, band.x2 = x0, x1
+        clearance = min(5., max(2., .4*(box.y2-box.y)))
+        if box.y2 < y0+.1*height:
+            band.y, band.y2 = y0, box.y2+clearance
+        elif box.y > y1-.1*height:
+            band.y, band.y2 = box.y-clearance, y1
+        else:
+            continue
+        bands.append(band)
+    return bands
+
+
 def prelayout_body_columns(
     instance: Any, entries: list[tuple[Any, Any, Any]], source_boxes: dict[int, Any],
     request_state: dict, *, eligible: Any, box_tuple: Any, text_box: Any, report: Any,
 ) -> None:
-    """在页内同栏硬边间原字号试排，成功整组落地；不足只登记实际测量。
+    """在页内同栏硬边间优先原字号试排，成功整组落地；不足只登记实际测量。
 
     source_boxes 是上游缩框前的段落框。组只包含译文正文与几何唯一归属
     的页级公式/编号；其他段落、图表和未知页级对象均作不可穿越边界。
@@ -865,14 +1700,18 @@ def prelayout_body_columns(
               and id(p) not in request_state.get("body_rendered_compositions", {})]
     if not bodies:
         return
-    # 原有段落的横向相交区形成栏；跨栏正文不参与借空间。
+    # 单栏论文的正文常占整页宽度的八成。双栏页仍将跨栏段落作为硬边界。
     columns = []
+    width = bounds[2]-bounds[0]
+    panels = _prose_panels(page, bodies, source_boxes)
+    single = _single_flow([source_boxes[id(p)] for p, _ in bodies], width)
     for p, fonts in sorted(bodies, key=lambda item: source_boxes[id(item[0])].x):
         box = source_boxes[id(p)]
-        if box.x2 - box.x > (bounds[2] - bounds[0]) * 0.65:
+        if id(p) not in panels and not single and box.x2 - box.x > width * .65:
             continue
         column = next((c for c in columns if abs(c[0] - box.x) < 12
-                       and min(c[1], box.x2) > max(c[0], box.x)), None)
+                       and min(c[1], box.x2) > max(c[0], box.x)
+                       and panels.get(id(c[2][0][0])) == panels.get(id(p))), None)
         if column is None:
             columns.append([box.x, box.x2, [(p, fonts)]])
         else:
@@ -896,6 +1735,8 @@ def prelayout_body_columns(
     equations = []
     fixed = [l.box for l in layouts if str(l.class_name).lower() in {
         "figure", "table", "title", "caption", "figure_caption", "table_caption"}]
+    fixed.extend(_folio_bands(page.pdf_paragraph, source_boxes, bounds,
+                              request_state.get("repeated_marginal_ids", ())))
     vertical_strokes = []
     for l in layouts:
         if l.class_name != "isolate_formula":
@@ -921,7 +1762,7 @@ def prelayout_body_columns(
     containers.update(request_state.get("body_background_forms", ()))
     for attr in ("pdf_character", "pdf_curve", "pdf_form", "pdf_figure"):
         for index, obj in enumerate(getattr(page, attr, ())):
-            if attr == "pdf_curve" and id(obj) in separators:
+            if attr in {"pdf_curve","pdf_form"} and id(obj) in separators:
                 continue
             if attr == "pdf_form" and id(obj) in containers:
                 continue
@@ -991,11 +1832,12 @@ def prelayout_body_columns(
         overflow: float
         ink: list[Any]
 
-    def measure(p: Any, units: list[Any], right: float, spacing: float = 1.5) -> BodyMeasure:
+    def measure(p: Any, units: list[Any], right: float, spacing: float = 1.5,
+                scale: float = 1.0) -> BodyMeasure:
         # 行宽决定断点，纵向空间只用于检验是否放得下。通过一次试排取得完整高度。
         b = source_boxes[id(p)]
         generous = Box(b.x, b.y2 - 16384.0, right, b.y2)
-        placed, fits = layout_body(units, generous, p, spacing)
+        placed, fits = layout_body(units, generous, p, spacing, scale)
         horizontal = max((max(b.x - u.box.x, u.box.x2 - right) for u in placed), default=0.0)
         if not fits or not placed:
             # Long formulas may include full lines. Measure the entire unit
@@ -1031,7 +1873,7 @@ def prelayout_body_columns(
         shifts, or smaller font sizes. A failed optional adjustment leaves the
         already valid original placements intact.
         """
-        if len(group) < 2 or len(original_ink) != len(group):
+        if not group or len(original_ink) != len(group):
             return
         paragraphs = [p for p, _ in group]
         size = paragraphs[0].pdf_style.font_size
@@ -1043,19 +1885,33 @@ def prelayout_body_columns(
         gaps = [a.y - b.y2 for a,b in itertools.pairwise(source)]
         if any(g > 1.5*size or g < -.75*size for g in gaps):
             return
-        if not any(a.y - b.y2 > g + 2.5*size
-                   for (a,b),g in zip(itertools.pairwise(original_ink), gaps)):
+        single = len(group) == 1
+        if single:
+            # A long passage between two section titles has no internal
+            # paragraph break. Use its own spare height, never the title gap.
+            ink = original_ink[0]
+            if ink.y2-ink.y < 7.5*size or ink.y-source[0].y < 3*size:
+                return
+        elif not any(a.y - b.y2 > g + 2.5*size
+                     for (a,b),g in zip(itertools.pairwise(original_ink), gaps)):
             return
         gaps = [max(g, .45*size) for g in gaps]
         top = original_ink[0].y2
         bottom = min(source[-1].y, original_ink[-1].y)
         # Line breaks are independent of line spacing. Try a slightly more
         # open leading before distributing the remaining vertical space.
-        for spacing in (1.65, 1.5):
+        # Add at most .22 em of leading and only when the average unused
+        # height justifies it. Spreading lines inside a paragraph is less
+        # disruptive than a large empty band between consecutive paragraphs.
+        total_ink = sum(b.y2-b.y for b in original_ink)
+        slack = top-bottom-total_ink-sum(gaps)
+        spacious = slack > .14*total_ink and slack >= 2.5*size
+        spacings = (1.72, 1.65, 1.57) if spacious else (1.65, 1.57)
+        for spacing in spacings if single else (*spacings, 1.5):
             metrics = [measure(p, units_by_id[id(p)], box.x2, spacing)
                        for p, box in zip(paragraphs, source)]
             if any(m.overflow or not m.ink for m in metrics):
-                return
+                continue
             extra = (top - bottom - sum(gaps) - sum(m.above+m.below for m in metrics))
             if extra >= 0:
                 break
@@ -1073,7 +1929,7 @@ def prelayout_body_columns(
             if not fits or sum(not u.is_space for u in placed) != sum(not u.is_space for u in units):
                 return
             ink = ink_boxes(placed)
-            if not ink or any(_overlaps(b, obstacle) for b in ink for obstacle in occupied):
+            if not ink or _first_overlap(ink, occupied):
                 return
             occupied.extend(ink)
             targets.append(target)
@@ -1085,10 +1941,18 @@ def prelayout_body_columns(
                 "count": len(group), "line_spacing": spacing, "added_gap_pt": round(share, 2)})
 
     for left, right, members in columns:
+        panel_ids, frame = panels.get(id(members[0][0]), (frozenset(), None))
+        if frame is not None:
+            right = min(right, frame.x2 - 1)
         plan = functools.partial(_plan, right)
         area = Box(left, bounds[1], right, bounds[3])
         member_ids = {id(p) for p, _ in members}
-        hard = [b for b in fixed if min(b.x2, right) >= max(b.x, left)]
+        hard = [b for b in fixed if id(b) not in panel_ids and min(b.x2, right) >= max(b.x, left)]
+        if frame is not None:
+            # The fill stays fixed. Its edges constrain the inside column and
+            # its entire area blocks surrounding prose.
+            hard.extend((Box(frame.x, frame.y2-1, frame.x2, frame.y2),
+                         Box(frame.x, frame.y, frame.x2, frame.y+1)))
         hard.extend(source_boxes[id(p)] for p, _, _ in entries
                     if id(p) not in member_ids and id(p) not in discarded and _overlaps(source_boxes[id(p)], area))
         column_equations = [e for e in movable if _overlaps(e["box"], area)]
@@ -1134,7 +1998,7 @@ def prelayout_body_columns(
                     initial_fits = False
                     break
                 ink = ink_boxes(placed)
-                if any(_overlaps(b, obstacle) for b in ink for obstacle in obstacles):
+                if _first_overlap(ink, obstacles):
                     initial_fits = False
                     break
                 obstacles.extend(ink)
@@ -1152,13 +2016,25 @@ def prelayout_body_columns(
             floor = lower + 0.02
             measurements = {id(p): column_measures.get(id(p)) or measure(p, units_by_id[id(p)], right)
                             for p, _ in group}
-            # 先保持 1.5 倍行距并尽量保留段距。空间确实不足才逐档收紧，
-            # 每次仍用原字号、原字形和相同的公式，最终逐字检查墨迹与障碍。
+            # 先保持原字号并尽量保留段距。空间不足再逐档收紧行距。
             upper_edge, lower_edge = top, floor
-            for line_spacing in (1.5, 1.42, 1.34, 1.25):
+            trials = [(1.0, s) for s in (1.5, 1.42, 1.34, 1.25, 1.19, 1.16)]
+            # Fallback only inside this bounded group. Do not shrink another
+            # section, already small print, or a separately positioned equation.
+            smallest = min(float(p.pdf_style.font_size) for p, _ in group)
+            trials.extend((s, 1.20) for s in (.98, .96, .94, .92, .90) if s*smallest >= 8.5)
+            # A paragraph squeezed between two formulae or above a folio
+            # often has less than ten lines of room. Offer the last few
+            # sizes only for multiline prose; keep the 8.5 pt reading floor.
+            if upper_edge-lower_edge >= 5*smallest:
+                trials.extend((s, 1.16) for s in (.9, .88, .86, .84, .82) if s*smallest >= 8.5)
+            failed_width = None
+            for scale, line_spacing in trials:
+                if scale == failed_width:
+                    continue
                 top, floor = upper_edge, lower_edge
                 if line_spacing != 1.5:
-                    measurements = {id(p): measure(p, units_by_id[id(p)], right, line_spacing)
+                    measurements = {id(p): measure(p, units_by_id[id(p)], right, line_spacing, scale)
                                     for p, _ in group}
                 # 首末段靠固定障碍的一侧只计与其水平相交的墨迹。短行旁边的
                 # 小对象、检测框里的空白及字体上下行留量均不占用整行。
@@ -1176,6 +2052,12 @@ def prelayout_body_columns(
                     elif facing:
                         relaxed_floor -= max(0.0, m.below - max(b.y2 - i.y for i in facing))
                 horizontal = max(v.overflow for v in measurements.values())
+                if horizontal:
+                    # Changing only the leading cannot make a long formula
+                    # narrower. A smaller supported scale may still fit.
+                    failed_width = scale
+                    deficit = 0.0
+                    continue
                 planned = []
                 spaces = ((True, top, floor), (False, top, floor),
                           (True, relaxed_top, relaxed_floor), (False, relaxed_top, relaxed_floor))
@@ -1198,7 +2080,32 @@ def prelayout_body_columns(
                             else:
                                 high = middle
                         break
-                if planned or horizontal:
+                if not planned:
+                    continue
+                # 最终框再试排，全部成立后一次性提交，字形生成仍由原正文入口负责。
+                prepared = {}
+                # 按最终提交位置独立检查所有硬边、相邻公式和之前落定的段。
+                moving = {id(e) for e in equations}
+                barriers = [*hard, *[e["box"] for e in column_equations if id(e) not in moving]]
+                for owner, target in planned:
+                    if isinstance(owner, dict):
+                        box = owner["box"]
+                        barriers.append(Box(box.x, box.y + target, box.x2, box.y2 + target))
+                for owner, target in planned:
+                    if not isinstance(owner, dict):
+                        units = units_by_id[id(owner)]
+                        placed, fits = layout_body(units, target, owner, line_spacing, scale)
+                        complete = sum(not u.is_space for u in placed) == sum(not u.is_space for u in units)
+                        ink = ink_boxes(placed, False)
+                        collision = _first_overlap(ink, barriers)
+                        if not fits or not complete or collision:
+                            break
+                        prepared[id(owner)] = placed
+                        barriers.extend(ink)
+                # A short descender can still touch a footnote even when
+                # the measured height fits. Try the remaining layouts before
+                # returning the whole region to the source language.
+                if len(prepared) == len(group):
                     break
             if deficit > 0 or horizontal > 0:
                 # 组无解时不移动任何对象；所有正文一起回到源版，避免混排覆盖。
@@ -1217,27 +2124,7 @@ def prelayout_body_columns(
                         logging.getLogger("ztf_body_layout").warning(json.dumps(record, ensure_ascii=False))
                         emitted.add(id(first))
                 continue
-            # 最终框再试排，全部成立后一次性提交，字形生成仍由原正文入口负责。
-            prepared = {}
             from babeldoc.format.pdf.document_il import PdfParagraphComposition
-            # 按最终提交位置独立检查所有硬边、相邻公式和之前落定的段。
-            moving = {id(e) for e in equations}
-            barriers = [*hard, *[e["box"] for e in column_equations if id(e) not in moving]]
-            for owner, target in planned:
-                if isinstance(owner, dict):
-                    box = owner["box"]
-                    barriers.append(Box(box.x, box.y + target, box.x2, box.y2 + target))
-            for owner, target in planned:
-                if not isinstance(owner, dict):
-                    units = units_by_id[id(owner)]
-                    placed, fits = layout_body(units, target, owner, line_spacing)
-                    complete = sum(not u.is_space for u in placed) == sum(not u.is_space for u in units)
-                    ink = ink_boxes(placed, False)
-                    collision = next(((i, h) for i in ink for h in barriers if _overlaps(i, h)), None)
-                    if not fits or not complete or collision:
-                        break
-                    prepared[id(owner)] = placed
-                    barriers.extend(ink)
             if len(prepared) != len(group):
                 request_state.setdefault("body_column_fallback", set()).update(id(p) for p, _ in group)
                 position = request_state.get("paragraph_positions", {}).get(id(owner), (page.page_number, 0))
@@ -1274,6 +2161,12 @@ def prelayout_body_columns(
             if line_spacing < 1.5:
                 request_state.setdefault("body_line_spacing", {}).update(
                     {id(p): line_spacing for p, _ in group})
+            if scale < 1:
+                request_state.setdefault("body_fitted_scale", {}).update(
+                    {id(p): scale for p, _ in group})
+                report({"event":"body_dense_fit", "page":page.page_number + 1,
+                        "count":len(group), "scale":scale, "line_spacing":line_spacing,
+                        "minimum_size":round(scale * smallest, 3)})
             request_state.setdefault("body_prelaid_compositions", {}).update(rendered_groups)
             for owner, target in planned:
                 if isinstance(owner, dict):

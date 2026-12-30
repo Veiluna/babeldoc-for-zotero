@@ -205,6 +205,7 @@ var ZoteroTranslateFilesRunner = (function () {
   }
 
   async function translate(attachmentItem, options) {
+    var startedAt = Date.now();
     options = options || {};
     var signal = options.signal;
     var onProgress = typeof options.onProgress === "function" ? options.onProgress : function () {};
@@ -264,6 +265,20 @@ var ZoteroTranslateFilesRunner = (function () {
       if (!isExistingFile(pythonPath)) {
         throw new Error("无法找到自动安装的 BabelDOC Python 环境，请在设置中点击“修复环境”。");
       }
+      var directML = false;
+      if (settings.useDirectML) {
+        directML = typeof ZoteroTranslateFilesInstaller.ensureDirectML === "function" &&
+          await ZoteroTranslateFilesInstaller.ensureDirectML({
+          signal: signal,
+          onProgress: function (progress) {
+            try { onProgress(progress); } catch (_) { /* Progress UI is optional. */ }
+          },
+        });
+        if (!directML) {
+          try { onProgress({ stage: "DirectML 不可用，改用本机 CPU 识别版面", overall: 0 }); }
+          catch (_) { /* Continue on the installed CPU backend. */ }
+        }
+      }
 
       var { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
 
@@ -289,9 +304,11 @@ var ZoteroTranslateFilesRunner = (function () {
       // them by path and never executes from inside the addon directory.
       var pythonHelpers = [
         ["ztf_inline_formulas.py", "公式辅助模块"],
+        ["ztf_layout_runtime.py", "本地版面检测运行时"],
         ["ztf_body_layout.py", "中文正文排版模块"],
         ["ztf_dense_plots.py", "密集图形显示优化模块"],
         ["ztf_codex_subscription.py", "Codex 订阅翻译模块"],
+        ["ztf_pdf_text.py", "数学符号复制与搜索模块"],
         ["ztf_style_guards.py", "样式保护辅助模块"],
         ["ztf_links.py", "链接恢复辅助模块"],
         ["ztf_timing.py", "保存计时辅助模块"],
@@ -379,6 +396,8 @@ var ZoteroTranslateFilesRunner = (function () {
         arguments: args,
         environment: {
           ZTF_TRANSLATION_ENGINE: useCodex ? "codex" : "api",
+          ZTF_CODEX_PARALLEL: useCodex && settings.codexParallel === true ? "1" : "0",
+          ZTF_DIRECTML: directML ? "1" : "0",
           ZTF_OPENAI_API_KEY: apiKey,
           ZTF_TRANSLATE_REFERENCES: settings.translateReferences ? "1" : "0",
           ZTF_PRESERVE_DENSE_VECTORS: settings.preserveDenseVectors ? "1" : "0",
@@ -643,8 +662,17 @@ var ZoteroTranslateFilesRunner = (function () {
         }
       }
 
+      var bytes = null;
+      try {
+        var measured = Number(pathToFile(artifacts[0].path).fileSize);
+        if (Number.isSafeInteger(measured) && measured > 0) bytes = measured;
+      } catch (_) {
+        // A missing metric must not discard a validated export.
+      }
       return {
         outputPath: artifacts[0].path,
+        outputBytes: bytes,
+        exportMs: Math.max(0, Date.now() - startedAt),
         outputPaths: artifacts,
         warning: warning,
         preservationWarnings: preservationWarnings,

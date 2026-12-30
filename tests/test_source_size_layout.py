@@ -27,6 +27,110 @@ RUNNER = ROOT / "addon/content/python/ztf_babeldoc_runner.py"
 SOURCE_SIZE = 7.9701
 
 
+class LayoutRuntimeTest(unittest.TestCase):
+    def test_local_directml_only_handles_the_actual_layout_model_and_stays_sequential(self):
+        import ztf_babeldoc_runner as runner
+        import numpy as np
+        from unittest.mock import Mock
+        out=np.array([[[0,0,10,20,.7,2]]])
+        image=np.zeros((1,3,8,8),dtype=np.float32)
+        session=Mock()
+        session.get_providers.return_value=["DmlExecutionProvider","CPUExecutionProvider"]
+        session.run.return_value=[out]
+        opts=Mock()
+        runtime=SimpleNamespace(SessionOptions=Mock(return_value=opts),InferenceSession=Mock(return_value=session),
+                       ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL=7),
+                       get_available_providers=lambda:["DmlExecutionProvider","CPUExecutionProvider"])
+        model=Mock()
+        onnx=SimpleNamespace(load_model_from_string=Mock(return_value=model))
+        detector=SimpleNamespace(_FIXED_IMGSZ=8,_make_static_model=Mock(return_value=model))
+        model.SerializeToString.return_value=b"static"
+        module=SimpleNamespace(onnxruntime=runtime,onnx=onnx,OnnxModel=detector)
+        with runner._layout_runtime(module,16,directml=True)as info:
+            tuned=module.onnxruntime.InferenceSession(b"source",providers=["CPUExecutionProvider"])
+            self.assertIs(tuned.run(None,{"images":image})[0],out)
+            detector._make_static_model.assert_called_once_with(model,8)
+            self.assertIs(opts.enable_mem_pattern,False)
+            self.assertEqual(opts.execution_mode,7)
+            self.assertEqual(runtime.InferenceSession.call_args.args,(b"static",))
+            self.assertEqual(runtime.InferenceSession.call_args.kwargs["providers"],session.get_providers())
+            self.assertEqual(info["accelerated_pages"],1)
+            self.assertFalse(info.get("fallback"))
+            module.onnxruntime.InferenceSession(b"custom",providers=["CPUExecutionProvider"],sess_options=None)
+            runtime.InferenceSession.assert_called_with(b"custom",providers=["CPUExecutionProvider"],sess_options=None)
+        self.assertIs(module.onnxruntime,runtime)
+
+    def test_device_failure_keeps_original_model_and_retries_only_local_inference(self):
+        import ztf_babeldoc_runner as runner
+        import numpy as np
+        from unittest.mock import Mock
+        for why in ("unavailable","constructor","run","shape","nonfinite"):
+            with self.subTest(why=why):
+                gpu,cpu=Mock(),Mock()
+                gpu.run.return_value=[np.ones((1,1,6))*np.nan]
+                gpu.get_providers.return_value=["DmlExecutionProvider"]
+                if why=="run":
+                    gpu.run.side_effect=RuntimeError("device private error")
+                cpu.run.return_value=["ok"]
+                def init(model,**kw):
+                    if "DmlExecutionProvider" in kw["providers"]:
+                        if why=="constructor":
+                            raise RuntimeError("device private error")
+                        return gpu
+                    self.assertEqual(model,b"raw")
+                    return cpu
+                runtime=SimpleNamespace(SessionOptions=Mock(), InferenceSession=Mock(side_effect=init),
+                                      ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL=7),
+                                      get_available_providers=lambda:[] if why=="unavailable" else ["DmlExecutionProvider"])
+                module=SimpleNamespace(onnxruntime=runtime,onnx=Mock(),
+                    OnnxModel=SimpleNamespace(_FIXED_IMGSZ=8,_make_static_model=Mock()))
+                data={"images":np.ones((2 if why=="shape" else 1,3,8,8))}
+                with runner._layout_runtime(module,16,directml=True)as info:
+                    obj=module.onnxruntime.InferenceSession(b"raw",providers=["CPUExecutionProvider"])
+                    for _ in range(2):
+                        self.assertEqual(obj.run(None,data),["ok"])
+                    self.assertLessEqual(gpu.run.call_count,1)
+                    self.assertEqual(cpu.run.call_count,2)
+                    self.assertTrue(info["fallback"])
+                    self.assertNotIn("private",str(info))
+
+    def test_custom_options_only_reach_the_local_cpu_detector(self):
+        import ztf_babeldoc_runner as runner
+        from unittest.mock import Mock
+        opts = Mock()
+        runtime = SimpleNamespace(SessionOptions=Mock(return_value=opts), InferenceSession=Mock(),
+                                  get_available_providers=lambda:["CPUExecutionProvider"])
+        module = SimpleNamespace(onnxruntime=runtime)
+        with runner._layout_runtime(module, 16) as tuning:
+            wrapped = module.onnxruntime
+            self.assertEqual(wrapped.get_available_providers(), ["CPUExecutionProvider"])
+            wrapped.InferenceSession("model", providers=["CPUExecutionProvider"])
+            runtime.InferenceSession.assert_called_once_with("model",providers=["CPUExecutionProvider"],sess_options=opts)
+            self.assertEqual(opts.intra_op_num_threads,14)
+            opts.add_session_config_entry.assert_called_once_with("session.intra_op.allow_spinning","0")
+            self.assertEqual(tuning["threads"],14)
+            for opts0 in ({"providers":["CoreMLExecutionProvider","CPUExecutionProvider"]},
+                          {"providers":["CPUExecutionProvider"],"sess_options":"user"}):
+                wrapped.InferenceSession("other",**opts0)
+                runtime.InferenceSession.assert_called_with("other",**opts0)
+        self.assertIs(module.onnxruntime,runtime)
+        self.assertEqual(runtime.SessionOptions.call_count,1)
+
+    def test_bad_session_options_never_disable_the_installed_detector(self):
+        import ztf_babeldoc_runner as runner
+        from unittest.mock import Mock
+        runtime = SimpleNamespace(SessionOptions=Mock(side_effect=ValueError("unsupported")),
+                                  InferenceSession=Mock(return_value="actual"))
+        module = SimpleNamespace(onnxruntime=runtime)
+        with self.assertRaisesRegex(RuntimeError,"done"):
+            with runner._layout_runtime(module,16):
+                actual=module.onnxruntime.InferenceSession("model",providers=["CPUExecutionProvider"])
+                self.assertEqual(actual,"actual")
+                raise RuntimeError("done")
+        self.assertIs(module.onnxruntime,runtime)
+        runtime.InferenceSession.assert_called_once_with("model",providers=["CPUExecutionProvider"])
+
+
 class SourceSizeTypesettingEntryTest(unittest.TestCase):
     """真实排版类及 runner 补丁；字体映射固定为本机内置中文字体。"""
 
@@ -302,6 +406,29 @@ class SourceSizeTypesettingEntryTest(unittest.TestCase):
         self.assertEqual([c.box.y for c in page.pdf_character], original)
         self.assertTrue(all(c.pdf_character.box.y >= 448 for c in other.pdf_paragraph_composition))
 
+    def test_single_column_can_borrow_free_space_and_keep_every_glyph(self):
+        text = "这个段落需要重新排版，不能因为原框太短就丢掉整段译文。" * 5
+        first = self.paragraph(text, 360, 16, 502)
+        second = self.paragraph("下一段保留在正文范围内。", 360, 30, 418)
+        document = self.document([first, second])
+        sheet = document.page[0]
+        sheet.mediabox = self.il.Mediabox(box=self.il.Box(0, 0, 480, 600))
+        sheet.cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 480, 600))
+        sheet.page_layout.append(self.il.PageLayout(id=2, class_name="figure",
+                                                   box=self.il.Box(60, 300, 420, 405)))
+        for p in (first, second):
+            self.source_snapshot(p)
+        self.engine.typesetting_document(document)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        self.assertEqual(first.unicode, text)
+        for p in (first, second):
+            chars = [c.pdf_character for c in p.pdf_paragraph_composition]
+            self.assertEqual("".join(c.char_unicode for c in chars), p.unicode)
+            self.assertTrue(all(c.pdf_style.font_size == SOURCE_SIZE for c in chars))
+            self.assertTrue(all(60 <= c.box.x < c.box.x2 <= 420.001 and c.box.y >= 405 for c in chars))
+        self.assertGreater(min(c.pdf_character.box.y for c in first.pdf_paragraph_composition),
+                           max(c.pdf_character.box.y2 for c in second.pdf_paragraph_composition))
+
     def test_shorter_translation_spreads_whitespace_in_a_continuous_prose_column(self):
         document, first, second, heading, other = self.column_document("中文正文有足够的行间距。" * 3)
         page = document.page[0]
@@ -324,6 +451,213 @@ class SourceSizeTypesettingEntryTest(unittest.TestCase):
             c.pdf_character.box.y2 for c in second.pdf_paragraph_composition)
         self.assertGreaterEqual(gap,2)
         self.assertLess(gap,48)
+
+    def test_measured_candidate_that_hits_a_footnote_does_not_end_the_trial(self):
+        original = "末行需要避开脚注。" * 9
+        first = self.paragraph(original,180,12,488)
+        other = self.paragraph("注释", 180, 12, 417)
+        other.layout_label = "title"
+        doc = self.document([first,other])
+        page=doc.page[0]
+        page.cropbox=self.il.Cropbox(box=self.il.Box(0,0,480,600))
+        page.mediabox=self.il.Mediabox(box=self.il.Box(0,0,480,600))
+        self.source_snapshot(first)
+        mod=self.runner._load_helper("ztf_body_layout")
+        native=mod._first_overlap
+        candidates=[]
+        def overlap(ink, obstacles):
+            candidates.append(len(ink))
+            if len(candidates)==1:
+                return ink[-1],other.box
+            return native(ink,obstacles)
+        with patch.object(mod,"_first_overlap",side_effect=overlap):
+            self.engine.typesetting_document(doc)
+        self.assertGreaterEqual(len(candidates),2)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        self.assertEqual("".join(cp.pdf_character.char_unicode for cp in first.pdf_paragraph_composition),original)
+        self.assertEqual(first.scale,1)
+
+    def test_prose_inside_a_shaded_box_must_not_join_the_body_above_or_below_it(self):
+        pieces = ["段落上方的文字保持原位。" * 7, "结论必须在浅色底框中显示。" * 4,
+                  "框下的普通正文不占用框内的空间。" * 6]
+        a, middle, b = [self.paragraph(text, 332, height, y)
+                        for text, height, y in zip(pieces, (92, 23, 91), (366, 323, 201))]
+        document = self.document([a, middle, b])
+        page = document.page[0]
+        page.cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 450, 595))
+        page.mediabox = self.il.Mediabox(box=self.il.Box(0, 0, 450, 595))
+        for inset in (0, .35):
+            page.pdf_curve.append(self.il.PdfCurve(
+                box=self.il.Box(57+inset, 306+inset, 396-inset, 350-inset),
+                fill_background=True, stroke_path=False, xobj_id=-1))
+        for p in (a, middle, b):
+            self.source_snapshot(p)
+        self.engine.typesetting_document(document)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        for p, original, floor, ceil in zip((a, middle, b), pieces, (350,307,0), (595,349,306)):
+            chars = [c.pdf_character for c in p.pdf_paragraph_composition]
+            self.assertEqual("".join(c.char_unicode for c in chars), original)
+            self.assertGreaterEqual(min(c.box.y for c in chars), floor)
+            self.assertLessEqual(max(c.box.y2 for c in chars), ceil)
+        self.assertEqual(len(page.pdf_curve), 2)
+
+    def test_full_width_nested_panel_contains_indented_list_and_short_rows(self):
+        ps=[self.paragraph("条目中的条件和例子。"*(i%3+1),300 if i%2 else 105,32,620-i*43)
+            for i in range(11)]
+        for p in ps[1:]:
+            p.box.x+=10
+            p.box.x2+=10
+        doc=self.document(ps)
+        page=doc.page[0]
+        page.cropbox=self.il.Cropbox(box=self.il.Box(0,0,450,800))
+        page.mediabox=self.il.Mediabox(box=self.il.Box(0,0,450,800))
+        for d in (0,1):
+            page.pdf_curve.append(self.il.PdfCurve(box=self.il.Box(48+d,165+d,398-d,665-d),
+                                                   fill_background=True,stroke_path=False))
+        for p in ps:
+            self.source_snapshot(p)
+        self.engine.typesetting_document(doc)
+        self.assertEqual(len(self.state.get("body_layout_pending",{})),0)
+        for i,p in enumerate(ps):
+            chars=[v.pdf_character for v in p.pdf_paragraph_composition]
+            self.assertGreaterEqual(min(c.box.y for c in chars),167)
+            self.assertLessEqual(max(c.box.y2 for c in chars),663)
+            self.assertEqual("".join(c.char_unicode for c in chars),"条目中的条件和例子。"*(i%3+1))
+
+    def test_only_constrained_prose_uses_a_bounded_whole_group_scale(self):
+        text = "这是密集正文排版校验" * 20
+        first = self.paragraph(text, 200, 109, 391)
+        first.pdf_style.font_size = 10
+        heading = self.paragraph("下一节", 200, 10, 381)
+        heading.layout_label = "title"
+        normal = self.paragraph("后面的段落仍按原字号显示。", 200, 55, 310)
+        normal.pdf_style.font_size = 10
+        doc = self.document([first, heading, normal])
+        page = doc.page[0]
+        page.cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 500, 600))
+        page.mediabox = self.il.Mediabox(box=self.il.Box(0, 0, 500, 600))
+        for p in [first, normal]:
+            for char in self.source_snapshot(p):
+                char.pdf_style.font_size = 10
+        self.engine.typesetting_document(doc)
+        self.assertNotIn(id(first), self.state.get("body_layout_pending", {}))
+        chars = [c.pdf_character for c in first.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars), text)
+        self.assertGreaterEqual(first.scale, .90)
+        self.assertLess(first.scale, 1)
+        self.assertTrue(all(abs(c.pdf_style.font_size - 10*first.scale)<.001 for c in chars))
+        self.assertEqual(normal.scale, 1)
+        self.assertGreaterEqual(min(c.box.y for c in chars), 391)
+        self.assertEqual(heading.box.y, 381)
+
+    def test_dense_body_keeps_a_clear_folio_after_moving_to_the_opposite_side(self):
+        # The centered page number does not intersect this *source* column.
+        # The translated left column is later shifted to the right on sheet A.
+        text = "有图表和公式的密集正文"[:10] * 21
+        body = self.paragraph(text,232,105,66)
+        body.pdf_style.font_size=11.25
+        doc=self.document([body])
+        page=doc.page[0]
+        page.cropbox=self.il.Cropbox(box=self.il.Box(0,0,624,800))
+        page.mediabox=self.il.Mediabox(box=self.il.Box(0,0,624,800))
+        footer=self.paragraph("1286",24,10,48)
+        footer.layout_label="abandon"
+        footer.box.x,footer.box.x2=300,324
+        page.pdf_paragraph.append(footer)
+        for c in self.source_snapshot(body):
+            c.pdf_style.font_size=11.25
+        self.engine.typesetting_document(doc)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        glyphs=[v.pdf_character for v in body.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in glyphs),text)
+        self.assertGreaterEqual(min(c.box.y for c in glyphs),62)
+        self.assertGreaterEqual(min(c.pdf_style.font_size for c in glyphs),8.5)
+        self.assertLessEqual(max(c.box.y2 for c in glyphs),171.01)
+        self.assertEqual(footer.unicode,"1286")
+
+    def test_dense_prose_can_use_slightly_tighter_leading_without_shrinking(self):
+        text = "重复的中文一共有十个字"[:10] * 20
+        first = self.paragraph(text, 160, 95, 405)
+        heading = self.paragraph("下一节", 160, 10, 395)
+        heading.layout_label = "title"
+        doc = self.document([first, heading])
+        page = doc.page[0]
+        page.cropbox = self.il.Cropbox(box=self.il.Box(0, 0, 400, 600))
+        page.mediabox = self.il.Mediabox(box=self.il.Box(0, 0, 400, 600))
+        self.source_snapshot(first)
+        self.engine.typesetting_document(doc)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        chars = [c.pdf_character for c in first.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars), text)
+        self.assertTrue(all(c.pdf_style.font_size == SOURCE_SIZE for c in chars))
+        self.assertGreaterEqual(min(c.box.y for c in chars), 405)
+        self.assertLessEqual(max(c.box.y2 for c in chars), 500.01)
+        self.assertGreaterEqual(self.state["body_line_spacing"][id(first)], 1.16)
+        self.assertLess(self.state["body_line_spacing"][id(first)], 1.25)
+
+    def test_a_small_multiline_example_uses_leading_before_font_reduction(self):
+        text = "核对图中的示例输出与实验条件" * 10
+        note = self.paragraph(text, 154, 60, 240)
+        note.pdf_style.font_size = 7
+        note.layout_label = "figure_caption"
+        doc = self.document([note])
+        doc.page[0].cropbox = self.il.Cropbox(box=self.il.Box(0,0,400,600))
+        doc.page[0].mediabox = self.il.Mediabox(box=self.il.Box(0,0,400,600))
+        self.engine.typesetting_document(doc)
+        chars = [c.pdf_character for c in note.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars),text)
+        self.assertTrue(all(c.pdf_style.font_size == 7 for c in chars))
+        self.assertGreaterEqual(min(c.box.y for c in chars),239.99)
+        self.assertLessEqual(max(c.box.y2 for c in chars),300.01)
+        baselines = sorted({round(c.box.y,2) for c in chars})
+        self.assertGreaterEqual(len(baselines), 5)
+        self.assertGreaterEqual(min(b-a for a,b in itertools.pairwise(baselines)),8.3)
+
+    def test_nonbody_example_does_not_force_full_size_when_even_tight_leading_overflows(self):
+        text = "核对图中的示例输出与实验条件" * 10
+        note = self.paragraph(text,154,57,243)
+        note.pdf_style.font_size = 7
+        note.layout_label = "figure_caption"
+        doc = self.document([note])
+        doc.page[0].cropbox = self.il.Cropbox(box=self.il.Box(0,0,400,600))
+        doc.page[0].mediabox = self.il.Mediabox(box=self.il.Box(0,0,400,600))
+        self.engine.typesetting_document(doc)
+        chars = [c.pdf_character for c in note.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars),text)
+        self.assertTrue(all(6.64 < c.pdf_style.font_size < 7 for c in chars))
+        self.assertGreaterEqual(min(c.box.y for c in chars),242.99)
+        self.assertLessEqual(max(c.box.y2 for c in chars),300.01)
+
+    def test_single_long_prose_run_uses_empty_room_before_a_fixed_heading(self):
+        text = "正文译文采用适当的行间距。" * 9
+        first = self.paragraph(text, 128, 162, 338)
+        heading = self.paragraph("第三节", 128, 10, 310)
+        heading.layout_label = "title"
+        doc = self.document([first, heading])
+        page = doc.page[0]
+        page.cropbox = self.il.Cropbox(box=self.il.Box(0,0,400,600))
+        page.mediabox = self.il.Mediabox(box=self.il.Box(0,0,400,600))
+        self.engine.typesetting_document(doc)
+        self.assertFalse(self.state.get("body_layout_pending"))
+        chars = [c.pdf_character for c in first.pdf_paragraph_composition]
+        self.assertEqual("".join(c.char_unicode for c in chars),text)
+        self.assertEqual(heading.box.y,310)
+        self.assertEqual((first.box.x,first.box.x2),(60,188))
+        self.assertTrue(all(abs(c.pdf_style.font_size-SOURCE_SIZE)<.001 for c in chars))
+        self.assertGreaterEqual(min(c.box.y for c in chars),338)
+        spacing=self.state.get("body_line_spacing",{}).get(id(first),1.5)
+        self.assertGreater(spacing,1.5)
+        self.assertLessEqual(spacing,1.72)
+
+    def test_no_spacing_expansion_for_short_or_nearly_full_paragraphs(self):
+        for text,height in (("只有这一行。", 80), ("一二三四五六七八九十。"*8,76)):
+            first = self.paragraph(text, 128, height, 360)
+            doc = self.document([first])
+            page = doc.page[0]
+            page.cropbox = self.il.Cropbox(box=self.il.Box(0,0,400,600))
+            page.mediabox = self.il.Mediabox(box=self.il.Box(0,0,400,600))
+            self.engine.typesetting_document(doc)
+            self.assertNotIn(id(first), self.state.get("body_line_spacing",{}))
 
     def test_reflow_preserves_room_for_original_paragraph_gap(self):
         document, first, second, *_ = self.column_document("同栏正文。" * 8)
@@ -961,6 +1295,14 @@ class SourceSizeTypesettingEntryTest(unittest.TestCase):
                 pdf_character=[char("x", 5.98) for _ in range(30)])),
         ])
         self.assertEqual(self.runner._source_body_font_size(paragraph), SOURCE_SIZE)
+
+    def test_version_number_after_letters_is_kept_together(self):
+        from ztf_body_layout import _break_costs
+        for text in ("V2.0", "v1.3.4", "Python3.12"):
+            units = [SimpleNamespace(is_space=False, is_cannot_appear_in_line_end_punctuation=False)
+                     for _ in text]
+            costs = _break_costs(text, units)
+            self.assertTrue(all(n > 0 for n in costs[1:-1]), (text, costs))
 
     def test_short_names_references_and_figure_markers_wrap_as_units(self) -> None:
         for atom in ("GOST-Mamba", "DiceLoss", "图 4", "式（12）", "（Milletari et al., 2016）"):

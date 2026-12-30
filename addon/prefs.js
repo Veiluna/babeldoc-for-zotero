@@ -1,4 +1,6 @@
 pref("extensions.babeldoc-for-zotero.useCodex", false);
+pref("extensions.babeldoc-for-zotero.codexParallel", true);
+pref("extensions.babeldoc-for-zotero.useDirectML", false);
 pref("extensions.babeldoc-for-zotero.baseURL", "");
 pref("extensions.babeldoc-for-zotero.apiKey", "");
 pref("extensions.babeldoc-for-zotero.model", "");

@@ -23,6 +23,8 @@ from unittest.mock import patch
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).parent))
+from runner_deployment import deploy_runner
+
 # mock 模块导入时初始化 tokenizer；仅本次导入指定已有缓存，随后恢复环境。
 _token_cache = os.environ.get("TIKTOKEN_CACHE_DIR")
 _token_temporary = tempfile.TemporaryDirectory(prefix="formula-tokenizer-")
@@ -216,20 +218,9 @@ class InlineFormulaIntegrationTest(unittest.TestCase):
         cls.source = ARTIFACTS / "source.pdf"
         write_fixture(cls.source)
         # 模拟插件从 XPI 解出资源后，在 addon 目录之外启动 runner。
-        deployed = ARTIFACTS / "deployed"
-        deployed.mkdir(exist_ok=True)
-        shutil.copyfile(RUNNER, deployed / RUNNER.name)
-        for helper_name in (
-            "ztf_inline_formulas.py", "ztf_style_guards.py", "ztf_body_layout.py",
-            "ztf_dense_plots.py",
-            "ztf_links.py", "ztf_timing.py", "ztf_figure_text.py", "ztf_punctuation_cleanup.py",
-            "ztf_split_precompute.py",
-            "ztf_figure_background.py", "ztf_split_types.py",
-        ):
-            helper = ROOT / "addon/content/python" / helper_name
-            shutil.copyfile(helper, deployed / helper_name)
+        deployed = deploy_runner(cls, ARTIFACTS, RUNNER)
         cls.completed, cls.result, cls.inputs = run_translation(
-            cls.source, ARTIFACTS, runner=deployed / RUNNER.name)
+            cls.source, ARTIFACTS, runner=deployed)
 
     def output(self):
         self.assertEqual(self.completed.returncode, 0, self.completed.stderr[-4000:])

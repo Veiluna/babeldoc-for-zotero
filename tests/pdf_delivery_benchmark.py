@@ -26,6 +26,20 @@ def digest(value):
     return sha256(data.encode("utf-8")).hexdigest()
 
 
+def layout_entry(doc):
+    """Read the v1 selection map from a literal or an indirect PDF string."""
+    kind, value = doc.xref_get_key(-1, "Info/ZTFSplitLayout")
+    if kind != "xref":
+        return kind, value
+    # The general-purpose xref getter intentionally returns the reference.
+    # Let MuPDF resolve it and decode PDF strings (including escaped text).
+    mu = pdf.mupdf
+    document = mu.pdf_document_from_fz_document(doc.this)
+    info = mu.pdf_dict_gets(mu.pdf_trailer(document), "Info")
+    obj = mu.pdf_dict_gets(info, "ZTFSplitLayout")
+    return ("string", mu.pdf_to_text_string(obj)) if mu.pdf_is_string(obj) else ("invalid", "")
+
+
 def checksum(path):
     with path.open("rb") as file:
         h = sha256()
@@ -47,6 +61,18 @@ def target(document, item):
         named = item.get("nameddest")
         if named:
             n, x, y = document.resolve_link("#nameddest=" + named)
+            # A horizontal-fit destination specifies a vertical position
+            # only. Independently compare page/height with the name tree.
+            if type(n) is int and 0 <= n < len(document) and not math.isfinite(x) and math.isfinite(y):
+                names = getattr(document, "_qa_names", None)
+                if names is None:
+                    names = document._qa_names = document.resolve_names()
+                target = names.get(named) or {}
+                point = target.get("to")
+                if target.get("page") == n and point and len(point) == 2 and not document[n].rotation:
+                    verified = pdf.Point(point) * document[n].transformation_matrix
+                    if abs(verified.y-y) < .1 and 0 <= y <= document[n].rect.height:
+                        x = 0.0
             pos = (x, y)
         if (type(n) is int and 0 <= n < len(document)
                 and not isinstance(pos, str) and pos is not None
@@ -84,7 +110,7 @@ def benchmark(path, scale=2):
         repaired |= doc.is_repaired
     with pdf.open(path) as doc:
         repaired |= doc.is_repaired
-        split = doc.xref_get_key(-1, "Info/ZTFSplitLayout")[0] == "string"
+        split = layout_entry(doc)[0] == "string"
         toc = [[level, digest(title), page, target(doc, action)]
                for level, title, page, action in doc.get_toc(simple=False)]
         labels = doc.get_page_labels()

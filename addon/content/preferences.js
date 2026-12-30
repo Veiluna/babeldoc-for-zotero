@@ -318,6 +318,8 @@ var ZoteroTranslateFilesPreferences = (function () {
     pane.dataset.initialized = "true";
     var codex = document.getElementById(PANE_ID + "-use-codex");
     function syncEngine(active) {
+      var concurrency = document.getElementById(PANE_ID + "-codex-parallel");
+      if (concurrency) concurrency.disabled = !active;
       for (var suffix of ["-base-url", "-api-key", "-model", "-test"]) {
         var field = document.getElementById(PANE_ID + suffix);
         if (field) field.disabled = !!active;

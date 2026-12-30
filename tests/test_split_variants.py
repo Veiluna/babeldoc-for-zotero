@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import unittest
 from collections import Counter
@@ -19,6 +20,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon/content/pyth
 from ztf_split_types import MARGIN, SPANNING, PageColumns
 from ztf_split_variants import collect_source_chars, create_variants
 import ztf_split_variants as split_variants
+
+
+class VariantFontUsage(unittest.TestCase):
+    def test_regular_western_font_is_subset_only_for_a_generated_resource(self):
+        import pymupdf as pdf
+        font = Path.home()/".cache/babeldoc/fonts/NotoSerif-Regular.ttf"
+        if not font.is_file():
+            self.skipTest("Requires the installed BabelDOC Noto font")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"generated.pdf"
+            with pdf.open() as doc:
+                page = doc.new_page(width=310, height=144)
+                page.insert_text((23, 70),"Wavelength 73.2% and ASCII.",fontname=font.name,fontfile=str(font))
+                doc.save(path, deflate=True)
+            starting = path.read_bytes()
+            self.assertEqual(split_variants._subset_variant_fonts(path, {"Other.ttf"}), 0)
+            self.assertEqual(path.read_bytes(),starting)
+            with pdf.open(path) as before:
+                marks = before[0].get_text("words")
+                hashes = [before[0].get_pixmap(matrix=pdf.Matrix(i,i)).digest for i in (1,2)]
+            self.assertEqual(split_variants._subset_variant_fonts(path, {font.name}), 1)
+            self.assertLess(path.stat().st_size, len(starting)*.5)
+            with pdf.open(path) as after:
+                self.assertEqual(marks, after[0].get_text("words"))
+                self.assertEqual(hashes, [after[0].get_pixmap(matrix=pdf.Matrix(i,i)).digest for i in (1,2)])
+                self.assertTrue(after[0].search_for("Wavelength"))
+            self.assertEqual(split_variants._subset_variant_fonts(path, {font.name}), 0)
 
 
 def box(x, y, x2, y2):
@@ -91,6 +119,19 @@ def _snapshot(value, seen=None):
 
 
 class VariantTests(unittest.TestCase):
+    def test_wide_single_column_appendix_inside_two_column_paper(self):
+        def run(bounds):
+            return NS(layout_label="plain text",box=box(*bounds),unicode="A paragraph or list item")
+        def convert(bounds):
+            return bounds.x,bounds.y,bounds.x2,bounds.y2
+        current=NS(pdf_paragraph=[run((79,140+35*i,526,170+35*i))for i in range(6)])
+        current.pdf_paragraph.append(run((79,435,274,458)))
+        self.assertTrue(split_variants._single_page_flow(current,600,convert))
+        current.pdf_paragraph.append(run((315,435,534,458)))
+        self.assertFalse(split_variants._single_page_flow(current,600,convert))
+        current.pdf_paragraph = current.pdf_paragraph[:1]
+        self.assertFalse(split_variants._single_page_flow(current,600,convert))
+
     def test_foba_page17_watermark_is_margin_and_absent_from_chinese_variants(self):
         import gzip
         from ztf_split_lines import build_lines
@@ -513,6 +554,20 @@ class VariantTests(unittest.TestCase):
         self.assertEqual([len(v.page.pdf_form) for v in variants], [0, 2, 0])
         self.assertEqual([len(v.page.pdf_curve) for v in variants], [0, 1, 0])
 
+    def test_removed_chart_form_still_witnesses_the_order_of_retained_calls(self):
+        original=page()
+        original.pdf_xobject=[NS(xobj_id=i,xref_id=25) for i in (4,6,8)]
+        def call(i):
+            return NS(xobj_id=0,render_order=i,pdf_form_subtype=NS(pdf_xobj_form=NS(xref_id=25)))
+        original.pdf_form=[call(30),call(10)]
+        plan=NS(selected_forms=(call(20),))
+        with patch.object(split_variants,"remembered",return_value=plan), \
+             patch.object(split_variants,"plan_objects_removed",return_value=True):
+            self.assertEqual(split_variants._form_carriers(original),{0:8,1:4})
+            plan.selected_forms=(call(10),)
+            with self.assertRaisesRegex(ValueError,"form_carrier_order_unresolved"):
+                split_variants._form_carriers(original)
+
     def test_repeated_form_xref_keeps_distinct_invocations_and_only_active_streams(self):
         original = page()
         original.pdf_paragraph = []
@@ -702,6 +757,45 @@ class VariantTests(unittest.TestCase):
 
 
 class FontReuseTests(unittest.TestCase):
+    def test_font_template_for_forms_precedes_per_layer_stream_isolation(self):
+        import pymupdf as pdf
+        from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
+        source_stream=b"BT /helv 9 Tf 1 2 Td (inside) Tj ET"
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"source.pdf"
+            with pdf.open() as doc:
+                page0=doc.new_page(width=400,height=540)
+                form=doc.get_new_xref()
+                doc.update_object(form,"<</Type/XObject/Subtype/Form/BBox[0 0 44 20]/Resources<</Font<<>>>>>>")
+                doc.update_stream(form,source_stream)
+                doc.xref_set_key(page0.xref,"Resources",f"<</XObject<</Orig {form} 0 R>>>>")
+                doc.save(path)
+            mapper=NS(fontid2fontpath={"helv":None},
+                      fontid2font={"helv":NS(descent_fontmap=-200,ascent_fontmap=800,encoding_length=1,
+                                             is_bold=False,is_italic=False,is_serif=False,is_monospaced=False)},
+                      stage_name="font",get_used_font_ids=lambda _:{"helv"},
+                      translation_config=NS(progress_monitor=NS(stage_start=lambda *_:nullcontext(Mock()))))
+            mapper.add_font=Mock(side_effect=lambda pdf,il:FontMapper.add_font(mapper,pdf,il))
+            layers=split_variants._LayerFonts(NS(original_pdf_path=str(path),font_mapper=mapper))
+            for offset in (33,170,52):
+                xobj=NS(xobj_id=1,xref_id=form,pdf_font=[],base_operations=NS(value="unused"))
+                ref=NS(xref_id=form,do_args="Orig")
+                call=NS(xobj_id=0,ctm=[1,0,0,1,offset,200],render_order=10,
+                        pdf_form_subtype=NS(pdf_xobj_form=ref))
+                page=NS(pdf_xobject=[xobj],pdf_form=[call],page_number=0,pdf_font=[],pdf_paragraph=[])
+                with layers.open(NS(page=[page])) as doc:
+                    self.assertNotEqual(xobj.xref_id,form)
+                    self.assertEqual(doc.xref_stream(xobj.xref_id),source_stream)
+                    self.assertEqual(doc.xref_stream(form),source_stream)
+                    self.assertEqual(page.pdf_font[0].font_id,"helv")
+                    self.assertEqual(xobj.pdf_font,page.pdf_font)
+                    self.assertEqual(doc.xref_get_key(xobj.xref_id,"Resources/Font/helv"),
+                                     ("xref",f"{page.pdf_font[0].xref_id} 0 R"))
+                    self.assertEqual(ref.xref_id,xobj.xref_id)
+                    doc.update_stream(xobj.xref_id,b"q Q")
+                    page.pdf_font[0].font_id="mutated"
+            self.assertEqual(mapper.add_font.call_count,1)
+
     def test_shared_mapper_matches_fresh_writers_and_preserves_mono(self):
         """真实字体/写出器：比较内容流、字体对象，并计数循环内的字体加载。"""
         import dataclasses
@@ -777,10 +871,12 @@ class FontReuseTests(unittest.TestCase):
             actual.append(snapshot(pdf, p))
 
         with patch.object(backend, 'FontMapper', wraps=backend.FontMapper) as constructors, \
+                patch.object(mapper, 'add_font', wraps=mapper.add_font) as additions, \
                 patch.object(backend.PDFCreater, 'update_page_content_stream', checked_update):
             split_variants.render_variants(creator, tuple(
                 split_variants.Variant(i, p, ()) for i, p in enumerate(sequence)), str(output))
         self.assertEqual(constructors.call_count, 0)
+        self.assertLess(additions.call_count, len(sequence))
         self.assertEqual(actual, expected)
         self.assertEqual(len({id(doc) for doc in render_docs}), 3)
         self.assertEqual(dataclasses.asdict(document), before)
@@ -791,6 +887,21 @@ class FontReuseTests(unittest.TestCase):
             self.assertEqual(len(pdf), 3)
             self.assertEqual(pdf[0].get_text('rawdict'), pdf[2].get_text('rawdict'))
             self.assertEqual(pdf[0].get_pixmap().samples, pdf[2].get_pixmap().samples)
+            stream = pdf[0].read_contents()
+            self.assertEqual(stream.count(b" Tj "), 3)
+            self.assertLess(stream.count(b"BT /"), 3)
+
+        # The production caller already deep-copied the selected IL. Giving
+        # it up here must not mutate the original document or reorder layers.
+        owned = tuple(split_variants.Variant(i, copy.deepcopy(p), ()) for i, p in enumerate(sequence))
+        fast = root / 'consumed.pdf'
+        with patch.object(split_variants, "_copy_render_page", side_effect=AssertionError):
+            split_variants.render_variants(creator, owned, str(fast), consume=True)
+        self.assertEqual(dataclasses.asdict(document), before)
+        with pymupdf.open(output) as reference, pymupdf.open(fast) as test:
+            for a, b in zip(reference, test, strict=True):
+                self.assertEqual(a.get_pixmap().samples, b.get_pixmap().samples)
+                self.assertEqual(a.get_text('rawdict'), b.get_text('rawdict'))
 
 
 class MockRunnerTests(unittest.TestCase):
@@ -876,7 +987,9 @@ def render_checked(*args, **kwargs):
         result = render(*args, **kwargs)
         reference_path = args[2] + '.reference.pdf'
         with patch.object(variants, '_copy_il', reference_copy):
-            render(args[0], tuple(reference_variants), reference_path)
+            # Vary only the IL copy strategy. The comparison also checks exact
+            # extracted words, so both writers need the same ToUnicode fixes.
+            render(args[0], tuple(reference_variants), reference_path, **dict(kwargs,consume=False))
         import pymupdf
         hashes = []
         with pymupdf.open(args[2]) as actual, pymupdf.open(reference_path) as reference:
@@ -1264,7 +1377,8 @@ class HookFailureTests(unittest.TestCase):
                 with patch.object(split_variants, "collect_source_chars", return_value=()):
                     self.capture()
 
-                def render(*_):
+                def render(*_, **options):
+                    self.assertTrue(options["consume"])
                     self.temporary.write_bytes(b"partial PDF")
                     if failure == "render":
                         raise OSError("private")

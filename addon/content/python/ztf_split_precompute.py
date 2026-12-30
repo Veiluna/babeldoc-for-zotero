@@ -44,6 +44,19 @@ def fingerprint(source, inputs):
             'code': code.hexdigest()}
 
 
+def _changed_fields(before, after, expected, actual):
+    """Report the mismatched inputs without recording paths, hashes or boxes."""
+    changes = [key for key in ('source', 'code') if expected[key] != actual[key]]
+    if expected['layout'] != actual['layout']:
+        # Columns can be tuples in memory and lists after the JSON round trip.
+        if json.dumps(before['entries'], sort_keys=True) != json.dumps(after['entries'], sort_keys=True):
+            changes.append('columns')
+        for field in ('index', 'paragraphs', 'layouts'):
+            if [p[field] for p in before['layout']['pages']] != [p[field] for p in after['layout']['pages']]:
+                changes.append(field)
+    return changes
+
+
 class Precompute:
     def __init__(self, source, layout, entries, working, log=None):
         self.directory = Path(working) / '.split-precompute'
@@ -98,6 +111,7 @@ class Precompute:
         started = time.perf_counter()
         value = None
         reason = self.reason
+        details = {}
         try:
             if self.process is not None:
                 result = self.directory / 'result.pickle'
@@ -118,14 +132,17 @@ class Precompute:
                         with result.open('rb') as handle:
                             candidate = pickle.load(handle)
                         self.worker_seconds = candidate['seconds']
-                        if candidate['fingerprint'] != fingerprint(source, source_inputs(layout, entries)):
+                        inputs = source_inputs(layout, entries)
+                        current = fingerprint(source, inputs)
+                        if candidate['fingerprint'] != current:
                             reason = 'fingerprint_mismatch'
+                            details['changed'] = _changed_fields(self.inputs, inputs, candidate['fingerprint'], current)
                         else:
                             value = candidate
                             reason = 'hit'
         except Exception:
             reason = 'result_invalid'
-        self.emit('split_precompute_result', hit=value is not None, reason=reason,
+        self.emit('split_precompute_result', hit=value is not None, reason=reason, **details,
                   worker_seconds=self.worker_seconds, wait_seconds=round(time.perf_counter()-started, 4))
         return value
 
@@ -195,8 +212,10 @@ def worker(directory, cancelled):
                 with compose._layer(source, number, selected, graphic, graphic_cache=graphic_cache) as doc:
                     background.clip_source_layer_outside_figures(doc[0], clips)
                     filename = f'{number}-{kind}.pdf'
-                    selections = [tuple(box) for box in compose._text_boxes(doc[0])]
-                    boxes = [tuple(box) for box in compose._content_boxes(doc[0])] if owner != MARGIN else []
+                    content, text = (([], compose._text_boxes(doc[0])) if owner == MARGIN
+                                     else compose._layer_boxes(doc[0]))
+                    selections = [tuple(box) for box in text]
+                    boxes = [tuple(box) for box in content]
                     doc.save(directory / filename)
                     saved[kind] = {'file': filename, 'boxes': boxes, 'selections': selections}
             layers[number] = saved
@@ -223,7 +242,7 @@ if __name__ == '__main__':
         # stall that import until the parent closes the pipe. An earlier
         # parent exit still produces EOF as soon as the monitor starts.
         if os.name == 'nt':
-            import pymupdf
+            import pymupdf  # noqa: F401 - complete the native import before starting the stdin reader
         threading.Thread(target=parent_closed, daemon=True).start()
         worker(directory, cancelled)
         cancelled.wait()

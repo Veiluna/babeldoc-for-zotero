@@ -42,6 +42,36 @@ def _key(item: Line) -> tuple[str, float]:
     return " ".join(re.sub(r"\d+", "#", item.text).split()), item.baseline
 
 
+def _vertical_notices(lines, height):
+    """Recognize a single publisher strip even when split into individual glyphs.
+
+    Both the source stream and the translation model's layout use these lines.
+    Decide once per strip, before repeated digits can divide it at a column break.
+    """
+    right = max((line.x1 for line in lines), default=0)
+    notices = set()
+    run = []
+
+    def finish():
+        if not run or max(r.y1 for r in run) - min(r.y0 for r in run) < .16*height:
+            return
+        text = "".join("".join(r.text.split()) for r in run)
+        if re.search(r"arxiv:\d{4}\.|doi:?10\.|(?:isbn|issn)[:\d-]|©(?:19|20)\d\d|"
+                     r"authorizedlicenseduse", text, re.I):
+            notices.update(r.index for r in run)
+
+    for row in lines:
+        outer = (row.x1 < .11*right or row.x0 > .89*right) and row.x1-row.x0 < .055*height
+        if run and (not outer or abs(row.x0-run[0].x0) > 3 or abs(row.x1-run[0].x1) > 3
+                    or max(row.y0,run[-1].y0) - min(row.y1,run[-1].y1) > .04*height):
+            finish()
+            run.clear()
+        if outer:
+            run.append(row)
+    finish()
+    return notices
+
+
 def classify_margins(
     pages: Sequence[Sequence[Line]],
     heights: Sequence[float],
@@ -51,8 +81,8 @@ def classify_margins(
     """先标签后跨页重复；appended 不改变结果，页键包含无命中的页。
 
     数字串统一为 #（页码 9 / 10 也相同），空白折叠。baseline 直接比较
-    输入浮点数，不舍入、不放宽。重复须跨至少两页，且覆盖全篇至少 1/3。
-    heights 为冻结接口的页面尺寸输入，不用于设置页边区域或视觉容差。
+    输入浮点数，不舍入。纯数字页码另核对三页以上的递增关系和页边位置，
+    避免第一页基线的微小差异使居中页码被分到两栏。
     """
     if len(pages) != len(heights) or any(not math.isfinite(h) or h <= 0 for h in heights):
         raise ValueError("invalid_page_heights")
@@ -61,6 +91,8 @@ def classify_margins(
             if any(not _valid_box(box) for box in boxes):
                 raise ValueError("invalid_evidence_box")
     occurrences = defaultdict(set)
+    folios = defaultdict(list)
+    notices = {}
     for page, lines in enumerate(pages):
         for item in lines:
             if (not _valid_box((item.x0, item.y0, item.x1, item.y1))
@@ -69,16 +101,52 @@ def classify_margins(
             key = _key(item)
             if key[0]:
                 occurrences[key].add(page)
+            token = item.text.strip()
+            height = heights[page]
+            if item.y1 < height*.09 or item.y0 > height*.91:
+                baseline = item.baseline
+                if re.fullmatch(r"\d{1,6}", token) and item.x1-item.x0 <= 60:
+                    number = int(token)
+                elif (match := re.search(r"(?:©|ISBN\b).*[A-Za-z]\s*(\d{1,6})$",token,re.I)):
+                    number = int(match[1])
+                    # A publisher's line can contain two font sizes. For
+                    # comparison with other folios use the final digit,
+                    # not the most frequent height of the entire line.
+                    last = next((c for c in reversed(getattr(item, "chars", ()))
+                                 if c.text.strip()), None)
+                    if last and last.text.endswith(token[-1]):
+                        baseline = last.y1
+                    notices[page,item.index] = (item,token[:match.start(1)].strip())
+                else:
+                    continue
+                folios[number-page, item.y0 > height/2].append((page,item.index,item.x1,baseline))
+    sequence = {}
+    for rows in folios.values():
+        if len(rows) < 3:
+            continue
+        for page, index, x, y in rows:
+            matching = {p for p, _, x2, y2 in rows if abs(x-x2) <= 3 and abs(y-y2) <= .8}
+            if len(matching) >= 3 and len(matching)*3 >= len(pages):
+                sequence[page,index] = len(matching)
+                # A printed and a tagged copy at identical coordinates
+                # both belong to the shared margin, even if only one copy
+                # was grouped with the page number by the PDF producer.
+                if (page,index) in notices:
+                    row, label = notices[page,index]
+                    for other in pages[page]:
+                        if (other.text.strip() == label and abs(other.x0-row.x0) < .5
+                                and abs(other.baseline-row.baseline) < .5 and other.x1 < row.x1):
+                            sequence[page,other.index] = len(matching)
     result = {}
     for page, lines in enumerate(pages):
-        found = {}
+        found = dict.fromkeys(_vertical_notices(lines, heights[page]), "vertical")
         for item in lines:
             key = _key(item)
-            count = len(occurrences[key])
+            count = max(len(occurrences[key]), sequence.get((page,item.index),0))
             corroborated = _inside(item, (appended or {}).get(page, ()))
             if _inside(item, (tagged or {}).get(page, ())):
                 found[item.index] = "tagged"
-            elif key[0] and count >= 2 and count * 3 >= len(pages):
+            elif item.index not in found and key[0] and count >= 2 and count * 3 >= len(pages):
                 found[item.index] = "repeated"
             if item.index in found or corroborated:
                 _log("split_margin", page=page, line=item.index,

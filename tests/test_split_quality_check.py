@@ -86,8 +86,7 @@ class SplitQualityTests(SplitComposeFixture,unittest.TestCase):
         with fitz.open(self.source) as source:
             analysis=compose.analyze_source(source,layout)
             entries={i:{'columns':2} for i in range(2)}
-            self.assertEqual(compose.body_starts(source,analysis,entries),(None,None))
-            self.assertEqual(compose.column_translation(source,analysis,entries),0)
+            self.assertEqual(compose.column_origin_status(source,analysis,entries),((None,None),False))
         stats=self.run_compose(layout)
         self.assertEqual(stats['fallback_pages'],0)
         self.assertEqual([p['columns'] for p in stats['page_results']],[2,2])

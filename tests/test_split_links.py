@@ -9,6 +9,68 @@ from tests.test_split_compose import SplitComposeFixture
 import ztf_split_compose as compose
 
 class SplitLinksTests(SplitComposeFixture, unittest.TestCase):
+    def test_roman_section_and_numbered_table_use_verified_printed_headings(self):
+        with fitz.open() as doc:
+            p=doc.new_page(width=600,height=800)
+            p.insert_text((51,70),"See II and III")
+            p.insert_text((119,155),"II. BACKGROUND")
+            p.insert_text((136,310),"TABLE III: Timing")
+            doc.xref_set_key(doc.pdf_catalog(),"Dests",
+                f"<</section.2 [{p.xref} 0 R /XYZ 48 658 0] /table.caption.7 [{p.xref} 0 R /XYZ 48 501 0]>>")
+            with fitz.open(stream=doc.tobytes(),filetype="pdf") as src:
+                origin=src[0]
+                placements=[]
+                for token in ("II. BACKGROUND","TABLE III: Timing"):
+                    r=tuple(origin.search_for(token)[0])
+                    placements.append(compose.RegionPlacement(0,0,"a","source","en",r,r,(1,0,0,1,0,0)))
+                idx=compose._navigation_index(placements)
+                for name,box,x in [("section.2",origin.search_for("II")[0],119),
+                                   ("table.caption.7",origin.search_for("III")[0],136)]:
+                    link={"kind":fitz.LINK_NAMED,"nameddest":name,"from":box}
+                    target,why,_=compose._navigation_destination(src,link,idx,"en",anchor_page=origin)
+                    self.assertFalse(why)
+                    self.assertAlmostEqual(target["to"].x,x,delta=.5)
+                link["from"]=origin.search_for("II")[0]
+                self.assertEqual(compose._navigation_destination(
+                    src,link,idx,"en",anchor_page=origin)[1],"target_unmapped")
+
+    def test_side_notice_at_same_height_does_not_force_a_page_start(self):
+        ix=compose._navigation_index([
+            compose.RegionPlacement(0,0,"a","source","hf",(10,200,21,205),(10,200,21,205),(1,0,0,1,0,0)),
+            compose.RegionPlacement(0,0,"a","source","en",(48,200,202,209),(48,200,202,209),(1,0,0,1,0,0))])
+        self.assertEqual(compose._navigation_target(ix,0,(60,203),"en"), (0,fitz.Point(60,203),""))
+        self.assertEqual(compose._navigation_target(ix,0,(11,203),"en")[-1],"target_header_footer")
+
+    def test_indented_bibliography_point_does_not_snap_to_the_other_column(self):
+        ix=compose._navigation_index([
+            compose.RegionPlacement(1,2,"a","source","en",(48,217,299,227),(48,217,299,227),(1,0,0,1,0,0)),
+            compose.RegionPlacement(1,3,"b","source","en",(318,221,541,231),(48,221,271,231),(1,0,0,1,-270,0))])
+        self.assertEqual(compose._navigation_target(ix,1,(305,218),"en"),(3,fitz.Point(35,218),""))
+    def test_two_chinese_placements_use_the_visible_text_on_the_correct_sheet(self):
+        box=fitz.Rect(403,125,419,135)
+        ghost=compose.RegionPlacement(0,0,'a','mono','zh',(40,45,532,370),
+                                     (293,45,785,370),(1,0,0,1,253,0))
+        actual=compose.RegionPlacement(0,1,'b','mono','zh',(351,125,430,135),
+                                      (351,125,430,135),(1,0,0,1,0,0))
+        visible={(0,"zh"):[fitz.Rect(300,89,545,100)],(1,"zh"):[fitz.Rect(actual.output_box)]}
+        self.assertEqual(compose._anchor_pieces(box,[ghost,actual],visible),[(actual,box)])
+
+    def test_centered_real_section_can_recover_a_left_margin_bookmark(self):
+        with fitz.open() as doc:
+            page=doc.new_page(width=600,height=800)
+            page.insert_text((123,155),"2. Layout analysis")
+            dest=f"<</section.2 [{page.xref} 0 R /XYZ 50 658 0] /section.7 [{page.xref} 0 R /XYZ 50 658 0]>>"
+            doc.xref_set_key(doc.pdf_catalog(),"Dests",dest)
+            with fitz.open(stream=doc.tobytes(),filetype="pdf") as src:
+                bounds=(123,143,231,157)
+                rows=[compose.RegionPlacement(0,0,"a","source","en",bounds,bounds,(1,0,0,1,0,0))]
+                idx=compose._navigation_index(rows)
+                target,why,_=compose._navigation_destination(src,dict(kind=fitz.LINK_NAMED,nameddest="section.2"),idx,"en")
+                self.assertEqual(why,"")
+                self.assertAlmostEqual(target["to"].x,123,delta=1)
+                _,why,_=compose._navigation_destination(src,dict(kind=fitz.LINK_NAMED,nameddest="section.7"),idx,"en")
+                self.assertEqual(why,"target_unmapped")
+
     def test_unmapped_anchor_is_auditable_without_exporting_destination_content(self):
         events=[]
         with fitz.open() as source, fitz.open() as mono, fitz.open() as output:
@@ -40,6 +102,16 @@ class SplitLinksTests(SplitComposeFixture, unittest.TestCase):
                              (4,fitz.Point(55,80),""))
         self.assertNotIn(('source',2),index)
 
+    def test_reflowed_shared_equation_maps_only_source_points_to_the_new_height(self):
+        old = (55, 105, 558, 141)
+        moved = (55, 125, 558, 161)
+        obj = compose.RegionPlacement(2, 4, 'a', 'shared', 'object', old, moved, (1, 0, 0, 1, 0, 20))
+        index = compose._navigation_index([obj])
+        self.assertEqual(compose._navigation_target(index, 2, (55, 110), 'en'),
+                         (4, fitz.Point(55, 130), ""))
+        self.assertEqual(compose._navigation_target(index, 2, (55, 130), 'zh'),
+                         (4, fitz.Point(55, 130), ""))
+
     def test_destination_just_above_reference_preserves_original_vertical_coordinate(self):
         p=compose.RegionPlacement(1,3,'b','source','en',(230,303,365,311),(30,303,165,311),
                                   (1,0,0,1,-200,0))
@@ -56,6 +128,65 @@ class SplitLinksTests(SplitComposeFixture, unittest.TestCase):
                                     [region(91),region(100),region(100),region(110),region(100,1)])
         self.assertEqual([(p.out,tuple(box)) for p,box in hits],
                          [(0,(80,100,96,110)),(1,(80,100,96,110))])
+
+    def test_clipped_chart_ink_cannot_duplicate_a_text_link_on_the_other_language(self):
+        box = fitz.Rect(102, 163, 137, 177)
+        src = (90, 163, 182, 177)
+        main = compose.RegionPlacement(0, 0, 'a', 'mono', 'zh', src, (290, 163, 382, 177),
+                                       (1, 0, 0, 1, 200, 0))
+        spans = [compose.RegionPlacement(0, n, 'ab'[n], 'mono', 'span',
+                     (114, 51, 123, 221), (114, 51, 123, 221), (1,0,0,1,0,0)) for n in (0, 1)]
+        selection = {(0, 'zh'): [fitz.Rect(main.output_box)],
+                     (0, 'span'): [fitz.Rect(90, 42, 165, 145)]}
+        self.assertEqual(compose._anchor_pieces(box, [main, *spans], selection), [(main, box)])
+        self.assertEqual(len(compose._anchor_pieces(box, spans, selection)), 2)
+        selection[(0, 'span')].append(fitz.Rect(110, 160, 126, 180))
+        self.assertEqual(len(compose._anchor_pieces(box, [main, *spans], selection)), 3)
+
+    def test_explicit_top_destinations_keep_their_language_without_guessing_a_body_line(self):
+        items = [compose.RegionPlacement(0, 0, 'a', 'source', 'en', (52,95,251,108),
+                                         (52,95,251,108), (1,0,0,1,0,0)),
+                 compose.RegionPlacement(0, 0, 'a', 'mono', 'zh', (52,95,251,108),
+                                         (302,95,501,108), (1,0,0,1,250,0))]
+        index = compose._navigation_index(items)
+        with fitz.open() as doc:
+            doc.new_page(width=600, height=800)
+            ref = doc.page_xref(0)
+            doc.xref_set_key(doc.pdf_catalog(), "Dests",
+                             f"<</page.1 [{ref} 0 R /XYZ 45 782 0] /page.2 [{ref} 0 R /XYZ 45 782 0]>>")
+            with fitz.open(stream=doc.tobytes(), filetype="pdf") as source:
+                for kind, side, x, y, name, mapped in [
+                        (fitz.LINK_NAMED, "en", 52, 18, "page.1", True),
+                        (fitz.LINK_NAMED, "en", 52, 18, "page.2", False),
+                        (fitz.LINK_GOTO, "zh", 302, 0, None, True),
+                        (fitz.LINK_GOTO, "zh", 302, 18, None, False)]:
+                    link = dict(kind=kind, page=0, to=fitz.Point(45,y), nameddest=name)
+                    target, reason, _ = compose._navigation_destination(source, link, index, side)
+                    self.assertEqual(target["to"], fitz.Point(x,0))
+                    self.assertEqual(reason, "" if mapped else "target_unmapped")
+
+    def test_real_fit_width_maps_its_top_to_the_first_sheet_on_each_side(self):
+        index = compose._navigation_index([
+            compose.RegionPlacement(0, sheet, 'ab'[sheet], doc, side, (x,70,x+210,550),
+                                    (out,70,out+210,550), (1,0,0,1,out-x,0))
+            for sheet,x in [(1,310),(0,42)]
+            for doc,side,out in [('source','en',42),('mono','zh',310)]
+        ])
+        with fitz.open() as doc:
+            doc.new_page(width=600, height=800)
+            ref = doc.page_xref(0)
+            doc.xref_set_key(doc.pdf_catalog(), "Dests",
+                f"<</ref [{ref} 0 R /FitH 512] /empty [{ref} 0 R /FitH null]>>")
+            with fitz.open(stream=doc.tobytes(),filetype="pdf") as source:
+                for name,side,x in [('ref','en',42),('ref','zh',310),('empty','en',42)]:
+                    link = dict(kind=fitz.LINK_NAMED,nameddest=name,page=0)
+                    target, reason, _ = compose._navigation_destination(source, link, index, side)
+                    if name == 'empty':
+                        self.assertTrue(reason)
+                        continue
+                    self.assertEqual(reason, "")
+                    self.assertEqual(target["page"], 0)
+                    self.assertEqual(target["to"], fitz.Point(x,288))
 
     def test_document_modal_starts_drive_layers_regions_links_and_toc(self):
         layout=self.fixture()
@@ -79,7 +210,10 @@ class SplitLinksTests(SplitComposeFixture, unittest.TestCase):
                 doc.saveIncr()
         with fitz.open(self.source) as source:
             analysis=compose.analyze_source(source,layout)
-            self.assertEqual(compose.column_translation(source,analysis,{i:{'columns':2} for i in range(2)}),220)
+            origins, missing = compose.column_origin_status(source,analysis,{i:{'columns':2} for i in range(2)})
+            self.assertEqual(origins,(30,250))
+            self.assertFalse(missing)
+            self.assertEqual(origins[1]-origins[0],220)
         self.run_compose(layout)
         with fitz.open(self.output) as doc:
             for n,page in enumerate(doc):

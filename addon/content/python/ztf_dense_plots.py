@@ -9,6 +9,9 @@ import logging
 import math
 import os
 import re
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 
 import pymupdf as fitz
 
@@ -107,8 +110,6 @@ def _layers(doc, xref, raw):
 
 def _raster(commands, bounds):
     """Form 局部坐标下绘制四倍透明层，裁掉透明边缘，分离颜色与软蒙版。"""
-    import numpy as np
-
     x0, y0, x1, y1 = bounds
     with fitz.open() as scratch:
         page = scratch.new_page(width=x1 - x0, height=y1 - y0)
@@ -118,27 +119,37 @@ def _raster(commands, bounds):
                               compress=False)
         page.set_contents(stream)
         pix = page.get_pixmap(matrix=fitz.Matrix(_SCALE, _SCALE), alpha=True)
-        rgba = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 4)
-        opacity = rgba[:, :, 3]
-        rows = np.flatnonzero(opacity.any(axis=1))
-        cols = np.flatnonzero(opacity.any(axis=0))
-        if not len(rows) or not len(cols):
-            raise ValueError("empty_layer")
-        left, top = max(0, int(cols[0])-2), max(0, int(rows[0])-2)
-        right, bottom = min(pix.width, int(cols[-1])+3), min(pix.height, int(rows[-1])+3)
-        crop = rgba[top:bottom, left:right]
-        alpha = crop[:, :, 3]
-        rgb = crop[:, :, :3].copy()
-        # MuPDF 的透明像素已预乘透明度。PDF SMask 要求独立颜色，避免边缘发黑。
-        for first in range(0, len(alpha), 256):
-            part = alpha[first:first+256]
-            color = rgb[first:first+256]
-            y, x = np.nonzero((part > 0) & (part < 255))
-            a = part[y, x, None].astype(np.uint16)
-            color[y, x] = np.minimum(255, (color[y, x].astype(np.uint16) * 255 + a // 2) // a)
-        h, w = alpha.shape
-        matrix = (w / _SCALE, h / _SCALE, x0 + left / _SCALE, y1 - bottom / _SCALE)
-        return matrix, w, h, rgb.tobytes(), alpha.tobytes()
+        return _transparent_pixels(pix, x0, y1, _SCALE)
+
+
+def _transparent_pixels(pix, x0, y1, scale):
+    import numpy as np
+
+    rgba = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 4)
+    opacity = rgba[:, :, 3]
+    rows = np.flatnonzero(opacity.any(axis=1))
+    cols = np.flatnonzero(opacity.any(axis=0))
+    if not len(rows) or not len(cols):
+        raise ValueError("empty_layer")
+    # Snap the outer transparent padding to full local points. A tight
+    # fractional image origin makes PDF viewers resample even at integer zoom.
+    left = max(0, (int(cols[0])-2)//scale*scale)
+    top = max(0, (int(rows[0])-2)//scale*scale)
+    right = min(pix.width, ((int(cols[-1])+2)//scale+1)*scale)
+    bottom = min(pix.height, ((int(rows[-1])+2)//scale+1)*scale)
+    crop = rgba[top:bottom, left:right]
+    alpha = crop[:, :, 3]
+    rgb = crop[:, :, :3].copy()
+    # MuPDF 的透明像素已预乘透明度。PDF SMask 要求独立颜色，避免边缘发黑。
+    for first in range(0, len(alpha), 256):
+        part = alpha[first:first+256]
+        color = rgb[first:first+256]
+        y, x = np.nonzero((part > 0) & (part < 255))
+        a = part[y, x, None].astype(np.uint16)
+        color[y, x] = np.minimum(255, (color[y, x].astype(np.uint16) * 255 + a // 2) // a)
+    h, w = alpha.shape
+    matrix = (w / scale, h / scale, x0 + left / scale, y1 - bottom / scale)
+    return matrix, w, h, rgb.tobytes(), alpha.tobytes()
 
 
 def _image(doc, w, h, rgb, alpha):
@@ -151,6 +162,447 @@ def _image(doc, w, h, rgb, alpha):
 
     mask = embed(alpha, "Gray")
     return embed(rgb, "RGB", f"/SMask {mask} 0 R")
+
+
+# Matplotlib commonly draws thousands of copies of one small vector marker.
+# Expanding every Form invocation separately in the PDF parser and in both
+# reader columns is expensive. Only a complete, isolated sequence is eligible.
+_MARK_START = re.compile(rb"(?<!\S)q\s+(?:" + _NUM + rb"\s+){4}re\s+W\s+n\s+/(?P<gs>\w+)\s+gs\s+")
+_POINT = re.compile(rb"1\s+0\s+0\s+1\s+" + _NUM + rb"\s+" + _NUM +
+                    rb"\s+cm\s+/(?P<name>[A-Za-z]\w*)\s+Do\s*")
+_POINT_COUNT = 600
+
+
+def _marker_form(doc, parent, name):
+    kind, value = doc.xref_get_key(parent, "Resources/XObject/" + name)
+    if kind != "xref":
+        return False
+    xref = int(value.split()[0])
+    if (doc.xref_get_key(xref, "Subtype")[1] != "/Form" or
+            any(doc.xref_get_key(xref, tag)[0] != "null" for tag in ("Group", "OC", "Matrix"))):
+        return False
+    bounds = doc.xref_get_key(xref, "BBox")[1].strip("[]").split()
+    if len(bounds) != 4 or any(abs(float(x)) > 24 for x in bounds):
+        return False
+    raw = doc.xref_stream(xref)
+    return bool(raw and len(raw) < 2400 and not set(raw.translate(None, _DELETE_NUMBERS).split()) -
+                {b"J", b"j", b"w", b"m", b"l", b"c", b"h", b"re", b"B", b"f", b"S"})
+
+
+def _closed_hull_end(raw, offset):
+    """A cluster hull can precede the points, in its own saved state."""
+    section = raw[offset:offset+8192]
+    close = re.search(rb"(?<!\S)Q(?!\S)", section)
+    if not close:
+        return None
+    tokens = section[:close.start()].translate(None, _DELETE_NUMBERS).split()
+    if (len(tokens) < 5 or tokens[-2] != b"h" or tokens[-1] not in (b"B", b"f")
+            or tokens.count(b"m") != 1 or tokens.count(b"l") < 2
+            or set(tokens[:-2]) - {b"rg", b"RG", b"w", b"J", b"j", b"m", b"l"}):
+        return None
+    return offset+close.end()
+
+
+def _marker_band(doc, ref, raw):
+    start = end = None
+    verified = set()
+    total = 0
+    for m in _MARK_START.finditer(raw):
+        if end is None:
+            head = raw[:m.start()]
+            if any(t in head for t in (b"(", b"%", b"BI", b"BT", b" cm")):
+                return None
+            initial = re.findall(rb"/(\w+)\s+gs\b", head)
+            if len(initial) != len(re.findall(rb"\bgs\b", head)):
+                return None
+            for name in initial:
+                key = "Resources/ExtGState/" + name.decode("ascii")
+                kind, state = doc.xref_get_key(ref,key)
+                # The image uses non-stroking opacity. A chart background
+                # may set CA to zero for an invisible border.
+                if (kind != "dict" or re.search(r"/(?!(?:Type|ExtGState|CA|ca)\b)", state)
+                        or not re.search(r"/ca\s+1(?=[/> ])", state)):
+                    return None
+        elif raw[end:m.start()].strip():
+            break
+        gs = m["gs"].decode("ascii")
+        kind, state = doc.xref_get_key(ref, "Resources/ExtGState/"+gs)
+        if kind != "dict" or re.search(r"/(?!(?:Type|ExtGState|CA|ca)\b)", state):
+            break
+        if start is None:
+            hull_end = _closed_hull_end(raw,m.end())
+            if hull_end is not None:
+                # State is restored by the matched Q. Keep the hull in
+                # vector form and do not add its area to the raster band.
+                end = hull_end
+                continue
+        inner = re.search(rb"(?<!\S)q\s+", raw[m.end():m.end()+320])
+        if inner is None:
+            break
+        style = raw[m.end():m.end()+inner.start()]
+        if set(style.translate(None,_DELETE_NUMBERS).split()) - {b"rg",b"RG",b"J",b"j",b"w"}:
+            break
+        location = m.end()+inner.end()
+        points = 0
+        while (draw := _POINT.match(raw, location)):
+            name = draw["name"].decode("ascii")
+            if name not in verified:
+                if not _marker_form(doc, ref, name):
+                    return None
+                verified.add(name)
+            points += 1
+            location = draw.end()
+        stop = re.match(rb"Q\s+Q(?!\S)", raw[location:location+32])
+        if not stop or points < 50:
+            break
+        start = m.start() if start is None else start
+        end = location+stop.end()
+        total += points
+    if start is not None and total >= _POINT_COUNT:
+        return start, end
+    return None
+
+
+def _display_scales(page, candidates, scales):
+    """Read the actual transformation of each chart without visiting every dot."""
+    native = fitz.mupdf
+    document = native.pdf_document_from_fz_document(page.parent.this)
+
+    class Walker(native.PdfProcessor2):
+        def __init__(self, matrix, chain=()):
+            super().__init__()
+            self.matrix, self.stack, self.chain = matrix, [], chain
+            for name in ("q", "Q", "cm", "Do_form"):
+                getattr(self, "use_virtual_op_" + name)()
+
+        def op_q(self, ctx):
+            self.stack.append(self.matrix)
+
+        def op_Q(self, ctx):
+            if self.stack:
+                self.matrix = self.stack.pop()
+
+        def op_cm(self, ctx, a, b, c, d, e, f):
+            self.matrix = fitz.Matrix(a,b,c,d,e,f) * self.matrix
+
+        def op_Do_form(self, ctx, name, raw):
+            obj = native.PdfObj(native.ll_pdf_keep_obj(raw))
+            ref = native.pdf_to_num(obj)
+            if ref in self.chain:
+                return
+            m = native.pdf_xobject_matrix(obj)
+            matrix = fitz.Matrix(m.a,m.b,m.c,m.d,m.e,m.f) * self.matrix
+            if ref in candidates:
+                size = max(math.hypot(matrix.a,matrix.b), math.hypot(matrix.c,matrix.d))
+                scales[ref] = max(scales.get(ref,0), size)
+                return
+            child = type(self)(matrix, (*self.chain,ref))
+            native.pdf_process_contents(child, document, native.pdf_xobject_resources(obj),
+                                        obj, native.FzCookie())
+
+    native_page = native.pdf_page_from_fz_page(page.this)
+    try:
+        native.pdf_process_contents(Walker(page.transformation_matrix), document,
+                                    native.pdf_page_resources(native_page),
+                                    native.pdf_page_contents(native_page), native.FzCookie())
+    finally:
+        # Callback classes can outlive their work. Release their native
+        # document reference now so Windows can close the input immediately.
+        document = None
+
+
+def _marker_command(doc, probe, ref, commands, bounds, scale, name, *, uniform=False):
+    """Render only the selected commands in the original local coordinate system."""
+    resources = probe.xref_get_key(ref, "Resources")[1]
+    if len(bounds)!=4 or not all(math.isfinite(x) for x in bounds):
+        return None
+    x0,y0,x1,y1 = [fn(v) for fn,v in zip((math.floor,math.floor,math.ceil,math.ceil),bounds)]
+    if not 0 < (x1-x0)*(y1-y0)*scale**2 <= _MAX_PIXELS or x1<=x0 or y1<=y0:
+        return None
+    page = probe.new_page(width=x1-x0,height=y1-y0)
+    probe.xref_set_key(page.xref,"Resources",resources)
+    stream=probe.get_new_xref()
+    probe.update_object(stream,"<<>>")
+    probe.update_stream(stream, f"1 0 0 1 {-x0} {-y0} cm ".encode()+commands)
+    page.set_contents(stream)
+    pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),alpha=True)
+    (w,h,x,y),width,height,rgb,alpha=_transparent_pixels(pix,x0,y1,scale)
+    if uniform:
+        # All marks use one source colour. Fill transparent pixels with that
+        # same colour to avoid a dark fringe when the mask is downsampled.
+        pos=3*alpha.index(max(alpha))
+        rgb=rgb[pos:pos+3]*(width*height)
+    image=_image(doc,width,height,rgb,alpha)
+    doc.xref_set_key(ref,"Resources/XObject/"+name,f"{image} 0 R")
+    return f"q {w:g} 0 0 {h:g} {x:g} {y:g} cm /{name} Do Q".encode()
+
+
+def _compact_marker_chart(doc, probe, ref, raw, band, scale):
+    # Keep text, legend, axes, annotations and all other commands in order.
+    bounds = [float(x) for x in doc.xref_get_key(ref, "BBox")[1].strip("[]").split()]
+    start,end=band
+    command=_marker_command(doc,probe,ref,raw[start:end],bounds,scale,"ZTFMarkers")
+    if command is None:
+        return False
+    doc.update_stream(ref,raw[:start]+command+raw[end:])
+    return True
+
+
+_ISOLATED_CALL = re.compile(rb"(?<!\S)q\s*/(\w+)\s+gs\s*/(\w+)\s+Do\s+Q(?!\S)")
+
+
+def _prune_transparent_marks(doc, ref, raw):
+    """Remove repeated zero-opacity vector groups, never hidden text or annotation data."""
+    if raw.count(b" Do") < 100 or b"BI" in raw or b"%" in raw or b"#" in raw:
+        return 0
+    kind, dictionary = doc.xref_get_key(ref, "Resources/XObject")
+    if kind != "dict" or not re.fullmatch(r"<<(?:/\w+ \d+ 0 R)+>>",dictionary):
+        return 0
+    objects = {k:int(v) for k,v in re.findall(r"/(\w+) (\d+) 0 R",dictionary)}
+    states, groups = {}, {}
+
+    def transparent(name):
+        kind,value = doc.xref_get_key(ref,"Resources/ExtGState/"+name)
+        if kind=="xref":
+            value=doc.xref_object(int(value.split()[0]),compressed=True)
+        return ("/CA 0" in value and "/ca 0" in value and
+                re.fullmatch(r"<<(?:/(?:Type/ExtGState|(?:CA|ca) 0|(?:AIS|OP|op) false|"
+                             r"OPM [01]|SA (?:true|false)|SMask/None|BM/Normal))+>>",value))
+
+    def graphic(xref):
+        if (not xref or doc.xref_get_key(xref, "Subtype")[1]!="/Form"
+                or doc.xref_get_key(xref, "Group/S")[1]!="/Transparency"
+                or doc.xref_get_key(xref, "Group/K")[1] not in ("null","false")):
+            return False
+        paint=doc.xref_stream(xref)
+        if not paint or len(paint)>512:
+            return False
+        operators=re.sub(rb"/\w+\s+gs\b",b"",paint).translate(None,_DELETE_NUMBERS).split()
+        return (not set(operators)-{b"q",b"Q",b"cm",b"rg",b"RG",b"w",b"M",b"j",b"J",b"[]",b"d",
+                                    b"re",b"f",b"m",b"l",b"S"} and
+                operators.count(b"f")+operators.count(b"S")==1)
+
+    if doc.xref_get_key(ref, "Group/K")[1]=="true":
+        return 0
+    # Skip matches inside strings, including nested and escaped parentheses.
+    delimiters=iter(re.finditer(rb"\\.|\(|\)",raw,re.S))
+    token=next(delimiters,None)
+    depth=cursor=count=0
+    removed=set()
+    result=[]
+    for m in _ISOLATED_CALL.finditer(raw):
+        while token and token.start()<m.start():
+            depth+=(token[0]==b"(")-(token[0]==b")")
+            if depth<0:
+                return 0
+            token=next(delimiters,None)
+        if depth:
+            continue
+        state, name = (key.decode("ascii") for key in m.groups())
+        if state not in states:
+            states[state]=transparent(state)
+        if not states[state]:
+            continue
+        if name not in groups:
+            groups[name]=graphic(objects.get(name))
+        if groups[name]:
+            result.append(raw[cursor:m.start()])
+            cursor=m.end()
+            removed.add(name)
+            count+=1
+    if count<64:
+        return 0
+    result.append(raw[cursor:])
+    updated=b"".join(result)
+    removed.difference_update(t.decode("ascii") for t in re.findall(rb"/(\w+)",updated))
+    if removed:
+        keep="".join(f"/{n} {i} 0 R" for n,i in objects.items() if n not in removed)
+        doc.xref_set_key(ref, "Resources/XObject", "<<"+keep+">>")
+    doc.update_stream(ref,updated)
+    return count
+
+
+_CLOUD = re.compile(
+    rb"(?<!\S)q\s+((?:" + _NUM + rb"\s+){4})re\s+W\s+n\s+/(\w+)\s+cs\s+"
+    rb"(?:" + _NUM + rb"\s+){3}scn\s+"
+)
+_SMALL = rb"-?(?:[0-3](?:\.\d{1,8})?|\.\d{1,8})"
+_SPOT = re.compile(
+    rb"q\s+1\s+0\s+0\s+1\s+(?:" + _NUM + rb"\s+){2}cm\s+0\s+0\s+m\s+"
+    rb"(?:(?:" + _SMALL + rb"\s+){6}c\s+){4,10}h\s+f\*\s+Q\s+"
+)
+
+
+def _is_rgb(doc, ref, name):
+    kind,value=doc.xref_get_key(ref,"Resources/ColorSpace/"+name.decode("ascii"))
+    if kind=="name":
+        return value=="/DeviceRGB"
+    if kind=="xref":
+        value=doc.xref_object(int(value.split()[0]),compressed=True)
+    icc=re.fullmatch(r"\[\s*/ICCBased\s+(\d+)\s+0\s+R\s*\]",value)
+    return bool(icc and doc.xref_get_key(int(icc[1]),"N")==("int","3"))
+
+
+def _spot_bands(doc, ref, raw):
+    """Recognise isolated, uniformly coloured runs of small closed Bézier paths."""
+    if raw.count(b"f*") < _POINT_COUNT or b"ZTFSpotRun" in raw:
+        return ()
+    chunks, spans, previous = [], [], 0
+    for opening in _CLOUD.finditer(raw):
+        pos=opening.end()
+        count=0
+        while dot:=_SPOT.match(raw,pos):
+            pos=dot.end()
+            count+=1
+        if (count < _POINT_COUNT or not re.match(rb"Q(?!\S)",raw[pos:pos+2])
+                or not _is_rgb(doc,ref,opening[2])):
+            continue
+        x,y,w,h=map(float,opening[1].split())
+        if not (w>0 and h>0 and all(map(math.isfinite,(x,y,x+w,y+h)))):
+            continue
+        spans.append((opening.start(),pos+1,(x,y,x+w,y+h)))
+        chunks.extend((raw[previous:opening.start()],b" ZTFSpotRun "))
+        previous=pos+1
+    if not spans:
+        return ()
+    # Let MuPDF skip strings and comments and track graphics state *outside*
+    # those balanced runs. A local transform, transparency, text or pending
+    # clip invalidates the comparison with the Form's own bounding box.
+    from ztf_split_margins import _operations
+    chunks.append(raw[previous:])
+    short=b"".join(chunks)
+    if len(short)>1_000_000:
+        return ()
+    stack=[]
+    clean=True
+    pending=in_text=False
+    found=0
+    for _,_,op,args in _operations(short):
+        if op=="ZTFSpotRun":
+            if args or pending or in_text or not clean:
+                return ()
+            found+=1
+        elif op=="q":
+            stack.append(clean)
+        elif op=="Q":
+            if not stack:
+                return ()
+            clean=stack.pop()
+        elif op in ("cm","gs"):
+            clean=False
+        elif op in ("BT","ET"):
+            in_text=op=="BT"
+        elif op in ("m","re","W","W*"):
+            pending=True
+        elif op in ("n","S","s","f","F","f*","B","B*","b","b*"):
+            pending=False
+    return spans if found==len(spans) and not stack else ()
+
+
+def _compact_spots(doc, probe, ref, raw, bands, size):
+    bounds=fitz.Rect([float(x)for x in doc.xref_get_key(ref,"BBox")[1].strip("[]").split()])
+    if bounds.is_empty or bounds.is_infinite or not all(map(math.isfinite,bounds)):
+        return False
+    result=[]
+    last=0
+    for n,(start,end,clip) in enumerate(bands):
+        name="ZTFSpots"+str(n)
+        if doc.xref_get_key(ref,"Resources/XObject/"+name)[0]!="null":
+            continue
+        if bounds.intersects(fitz.Rect(clip)):
+            # Sub-point scatter marks need finer edge sampling than an
+            # ordinary line plot. All axes and labels remain live vectors.
+            command=_marker_command(doc,probe,ref,raw[start:end],clip,
+                                    max(1,math.ceil(8*size)),name,uniform=True)
+            if command is None:
+                continue
+        else:
+            # Both rectangles are in the same, untransformed Form space.
+            command=b""
+        result.extend((raw[last:start],command))
+        last=end
+    if not last:
+        return False
+    result.append(raw[last:])
+    doc.update_stream(ref,b"".join(result))
+    return True
+
+
+def _prepare_markers(source, target):
+    changed, seen = 0, set()
+    candidates, scales, spots = {}, {}, {}
+    with fitz.open(source) as doc, fitz.open(source) as probe:
+        if doc.needs_pass or doc.is_repaired:
+            return 0
+        for p in doc:
+            refs = {item[0] for item in p.get_xobjects()}
+            for ref in refs:
+                if not ref or ref in seen:
+                    continue
+                seen.add(ref)
+                if (doc.xref_get_key(ref, "Resources")[0] != "dict" or
+                        doc.xref_get_key(ref, "Resources/XObject")[0] != "dict" or
+                        doc.xref_get_key(ref, "Resources/XObject/ZTFMarkers")[0] != "null"):
+                    continue
+                raw = doc.xref_stream(ref)
+                if not raw or len(raw)>12_000_000:
+                    continue
+                if bands:=_spot_bands(doc,ref,raw):
+                    candidates[ref]=spots[ref]=bands
+                    continue
+                if raw.count(b" Do") < 100:
+                    continue
+                if _prune_transparent_marks(doc,ref,raw):
+                    changed+=1
+                    continue
+                if raw.count(b" Do") < _POINT_COUNT:
+                    continue
+                band = _marker_band(doc,ref,raw)
+                if band:
+                    candidates[ref] = band
+            if refs.intersection(candidates):
+                _display_scales(p, candidates, scales)
+        for ref, size in scales.items():
+            if ref in spots:
+                if _compact_spots(doc,probe,ref,doc.xref_stream(ref),spots[ref],size):
+                    changed+=1
+                continue
+            # At least four samples per displayed PDF point (288 dpi).
+            scale = max(1, math.ceil(_SCALE * size - 1e-5))
+            if _compact_marker_chart(doc, probe, ref, doc.xref_stream(ref), candidates[ref], scale):
+                changed += 1
+        if changed:
+            doc.save(target, garbage=0, deflate=True)
+    return changed
+
+
+@contextmanager
+def prepared_input(argv):
+    """Supply a private, same-named working copy only for dense scatter charts."""
+    if ("--files" not in argv or "--working-dir" not in argv
+            or os.environ.get("ZTF_PRESERVE_DENSE_VECTORS")=="1"):
+        yield 0
+        return
+    at = argv.index("--files")+1
+    work = argv.index("--working-dir")+1
+    if (max(at,work)>=len(argv) or not Path(argv[work]).is_dir() or
+            not Path(argv[at]).is_file() or Path(argv[at]).suffix.lower()!=".pdf"):
+        yield 0
+        return
+    original=argv[at]
+    with tempfile.TemporaryDirectory(prefix="chart-",dir=argv[work],ignore_cleanup_errors=True) as scratch:
+        target=Path(scratch)/Path(original).name
+        try:
+            count=_prepare_markers(original,target)
+        except Exception as error:
+            logging.getLogger(__name__).warning("marker_layers_retained %s", type(error).__name__)
+            count=0
+        if count:
+            argv[at]=str(target)
+        try:
+            yield count
+        finally:
+            argv[at]=original
 
 
 def _optimize_form(doc, xref, rect):
